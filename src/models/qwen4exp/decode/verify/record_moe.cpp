@@ -119,6 +119,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 PdlScope ps(pdl);
                 exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
                                            P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
+            } else if (kr_sh.n_tok > 0) {
+                krater_moe(L, kr_sh, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap, gx, v_.hit_scratch_, parts_out, cs);
             } else {
                 native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                       gx, v_.hit_scratch_, parts_out, cs);

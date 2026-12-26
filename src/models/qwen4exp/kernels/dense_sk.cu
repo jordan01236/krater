@@ -647,29 +647,26 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_wmma_gfx11_kernel(
         const uint8_t* B = sb + st * BN * SPAN;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            v4i32 va0[MI], va1[MI];
+            using op = basalt::gpu::kr_i8;   // this lane's values of its row's sixteen
+            op va0[MI], va1[MI];
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
                 const int r = wr * TM + mi * 16 + l_row;
-                const uint4 u0 = *reinterpret_cast<const uint4*>(A + sw(r, 2 * k + 0));
-                const uint4 u1 = *reinterpret_cast<const uint4*>(A + sw(r, 2 * k + 1));
-                __builtin_memcpy(&va0[mi], &u0, 16);
-                __builtin_memcpy(&va1[mi], &u1, 16);
+                va0[mi] = *reinterpret_cast<const op*>(A + sw(r, 2 * k + 0) + basalt::gpu::kr_from(l_half));
+                va1[mi] = *reinterpret_cast<const op*>(A + sw(r, 2 * k + 1) + basalt::gpu::kr_from(l_half));
             }
 #pragma unroll
             for (int ni = 0; ni < NI; ++ni) {
                 const uint8_t* bt = B + (wc * TN + ni * 16 + l_row) * SPAN + k * kQ81B;
                 const float s = __half2float(*reinterpret_cast<const __half*>(bt));
-                const uint4 b0 = *reinterpret_cast<const uint4*>(bt + 4);
-                const uint4 b1 = *reinterpret_cast<const uint4*>(bt + 20);
-                v4i32 vb0, vb1;
-                __builtin_memcpy(&vb0, &b0, 16);
-                __builtin_memcpy(&vb1, &b1, 16);
+                using op4 = op __attribute__((aligned(4)));   // the codes follow the scale: aligned to 4 bytes
+                const op vb0 = *reinterpret_cast<const op4*>(bt + 4 + basalt::gpu::kr_from(l_half));
+                const op vb1 = *reinterpret_cast<const op4*>(bt + 20 + basalt::gpu::kr_from(l_half));
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
                     v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-                    d = basalt::gpu::kr_wmma_i8(va0[mi], vb0, d);
-                    d = basalt::gpu::kr_wmma_i8(va1[mi], vb1, d);
+                    d = basalt::gpu::kr_mul_i8(va0[mi], vb0, d);
+                    d = basalt::gpu::kr_mul_i8(va1[mi], vb1, d);
 #pragma unroll
                     for (int e = 0; e < 8; ++e) acc[mi][ni][e] = fmaf(s, (float) d[e], acc[mi][ni][e]);
                 }
@@ -711,7 +708,7 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_wmma_gfx11_kernel(
             if (t < ncols) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const int r = row0 + wr * TM + mi * 16 + l_half + 2 * e;
+                    const int r = row0 + wr * TM + mi * 16 + basalt::gpu::kr_row(l_half, e);
                     y[(size_t) t * n_out + r] = __fmul_rn(pa[mi][ni][e], __ldg(rs + r));
                 }
             }
@@ -896,15 +893,17 @@ __global__ void __launch_bounds__(256) krater_sk_kernel(const uint8_t* __restric
     const bool second = g >= n0;
     const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    const uint8_t* wr = wm + (size_t) (row + l) * K + h * 128;
+    using op = basalt::gpu::kr_i8;   // this lane's values of its row's sixteen
+    const uint8_t* wr = wm + (size_t) (row + l) * K + h * 128 + basalt::gpu::kr_from(half);
     // the warp's chunks in chain order: K = 2048: q, q + 2; K = 4096: q, q + 6 (one chain), then q + 2, q + 4 (one each)
     const auto chunk = [&](int i) { return odd + (CH == 4 ? 2 * i : (i == 0 ? 0 : i == 1 ? 6 : 2 * i - 2)); };
     // two chunks' weights in flight: all four of K = 4096 at once would fill the 256 registers and spill
-    uint4 wv[2][8];
+    op wv[2][8];
+    const auto stream = [](const uint8_t* p) { return __builtin_nontemporal_load(reinterpret_cast<const op*>(p)); };
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) wv[i][j] = dense_stream16(wr + chunk(i) * 512 + j * 16);
+        for (int j = 0; j < 8; ++j) wv[i][j] = stream(wr + chunk(i) * 512 + j * 16);
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     // not unrolled across stages: unrolled, the compiler issues every load first and spills (and a spill under the
     // token rows' branch loses the other lanes' values the matrix instruction reads: wrong results, not only slow)
@@ -918,16 +917,16 @@ __global__ void __launch_bounds__(256) krater_sk_kernel(const uint8_t* __restric
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
         int xs[4] = {0, 0, 0, 0};
-        v4i32 xb[8] = {};
+        op xb[8] = {};
         if (l < T) {
             using gi32 = const __attribute__((address_space(1))) int;
-            using gv4 = const __attribute__((address_space(1), aligned(4))) v4i32;
+            using gop = const __attribute__((address_space(1), aligned(4))) op;
             const uint8_t* bp = x + ((size_t) l * NB + 16 * c + 4 * h) * kQ81B;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 xs[k] = *(gi32*) (bp + k * kQ81B);
-                xb[2 * k] = *(gv4*) (bp + k * kQ81B + 4);
-                xb[2 * k + 1] = *(gv4*) (bp + k * kQ81B + 20);
+                xb[2 * k] = *(gop*) (bp + k * kQ81B + 4 + basalt::gpu::kr_from(half));
+                xb[2 * k + 1] = *(gop*) (bp + k * kQ81B + 20 + basalt::gpu::kr_from(half));
             }
         }
 #pragma unroll
@@ -935,25 +934,22 @@ __global__ void __launch_bounds__(256) krater_sk_kernel(const uint8_t* __restric
             // the block's scale and its two halves in the instruction's own registers: loaded as nine words the compiler
             // shifts seven of them over by one
             const int d0 = xs[k];
-            const v4i32 b0 = xb[2 * k], b1 = xb[2 * k + 1];
+            const op b0 = xb[2 * k], b1 = xb[2 * k + 1];
             const float s = __half2float(__ushort_as_half((unsigned short) (d0 & 0xffff)));
-            v4i32 a0, a1;
-            __builtin_memcpy(&a0, &wv[ii][2 * k], 16);
-            __builtin_memcpy(&a1, &wv[ii][2 * k + 1], 16);
             v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-            d = basalt::gpu::kr_wmma_i8(a0, b0, d);
-            d = basalt::gpu::kr_wmma_i8(a1, b1, d);
+            d = basalt::gpu::kr_mul_i8(wv[ii][2 * k], b0, d);
+            d = basalt::gpu::kr_mul_i8(wv[ii][2 * k + 1], b1, d);
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = fmaf(s, (float) d[e], acc[e]);
         }
         if (i + 2 < NCW)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) wv[ii][j] = dense_stream16(wr + chunk(i + 2) * 512 + j * 16);
+            for (int j = 0; j < 8; ++j) wv[ii][j] = stream(wr + chunk(i + 2) * 512 + j * 16);
         asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
         if (i >= 1 && l < T) {   // a chain's end: logical warp (q, h)
             const int q = odd + (i == 1 ? 0 : 2 * i - 2);
 #pragma unroll
-            for (int e = 0; e < 8; ++e) part[h][q][l][half + 2 * e] = acc[e];
+            for (int e = 0; e < 8; ++e) part[h][q][l][basalt::gpu::kr_row(half, e)] = acc[e];
         }
     }
     __syncthreads();

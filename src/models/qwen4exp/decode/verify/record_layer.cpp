@@ -349,11 +349,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     static const bool ffn_q8_multi = [] { const char* e = std::getenv("BASALT_FFN_Q8_FUSE"); return e == nullptr || std::atoi(e) != 0; }();
     const auto& el_q8 = basalt::kernels::cpu::expert_layout();
     static const int kr_min_n = [] { const char* e = std::getenv("BASALT_KRATER_T1"); return e == nullptr || std::atoi(e) != 0 ? 1 : 2; }();
-    const bool ffn_hc_q8_n = ffn_q8_multi && dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && !dm && n >= kr_min_n && n <= 8 &&
+    // KRATER: with experts out of VRAM, on one card: the read writes the rows and one launch routes, plans the card's own
+    // groups and rings for the host's (native_router_bf16_pair_ring), in place of four
+    static const bool kr_ring_on = [] { const char* e = std::getenv("BASALT_KRATER_DM"); return e == nullptr || (std::atoi(e) & 2) != 0; }();
+    const bool kr_ring = kr_ring_on && dm && !glue_on && !sh_read && v_.dm_->pdev < 0 && v_.dm_->xp.empty() && v_.dm_->rq == nullptr &&
+                         v_.dm_->warm == nullptr && v_.dm_->wstat == nullptr && v_.dm_->vram < 0 && v_.route_prior_ <= 0.0f && v_.route_tail_skip_ <= 0 &&
+                         router_multi && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 3u) == 0 &&
+                         native_router_ring_ok((int) NE, (int) K, (int) N, n);
+    const bool ffn_hc_q8_n = ffn_q8_multi && dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && (!dm || kr_ring) && n >= kr_min_n && n <= 8 &&
                              v_.nat_xq_ != nullptr && v_.tile_type(l) == 0 && N % 32 == 0 && el_q8.native &&
                              el_q8.fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
 #else
-    constexpr bool ffn_hc_q8 = false, ffn_hc_q8_n = false;
+    constexpr bool ffn_hc_q8 = false, ffn_hc_q8_n = false, kr_ring = false;
 #endif
     {
         PdlScope ps(pdl);   // after the out projection's kernel
@@ -411,7 +418,28 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
     bool nat_q8_done = ffn_hc_q8_n;
+    const bool ringed = kr_ring && ffn_hc_q8_n && sh_pair && !routed;
     if (routed) {
+    } else if (ringed) {
+#if defined(BASALT_BACKEND_HIP)
+        try {
+            ResidentPlanArgs pa;
+            pa.res = v_.dm_->res0 + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+            pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.dm_->slot_off; pa.blob = (long long) v_.hits_.blob;
+            const WeightRef* nw[2] = {w_sg, w_su};
+            for (int r = 0; r < 2 && r < krater_prefetch(1); ++r) {
+                if (nw[r]->native_data == nullptr) continue;
+                pa.next_w[r] = nw[r]->native_data; pa.next_bytes[r] = (size_t) g.n_ff * basalt::kernels::iq_row_bytes(nw[r]->native_type, N);
+            }
+            RouterRing rr;
+            const int64_t r = l - v_.lb_;
+            rr.plan = v_.dm_->plan; rr.ring_m = v_.dm_->m_ring + r; rr.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+            rr.host_seq_m = v_.m_seq_; rr.peer_seq_m = v_.dm_->m_w; rr.ring = (uint32_t) (r + 1); rr.layer = (int) l;
+            PdlScope ps(pdl);
+            native_router_bf16_pair_ring(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_, (int) NE, (const uint16_t*) w_gi->data,
+                                         v_.sh_g_, (int) N, n, v_.ids_, v_.w_, (int) K, g.norm_topk, pa, rr, cs);
+        } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+#endif
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
@@ -494,7 +522,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
-    if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
+    if (ringed) {
+    } else if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
         ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
@@ -584,7 +613,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         kr_sh = {};
         // LOCAL PATCH (Krater): the shared expert inside the grouped experts' launches (post)
         static const bool kr_on = [] { const char* e = std::getenv("BASALT_KRATER_MOE"); return e == nullptr || std::atoi(e) != 0; }();
-        if (kr_on && ffn_hc_q8_n && !sh_read && sh_pair && v_.ar_on() && wsg->native_type == kNativeI8Row &&
+        // with experts out of VRAM too: the route's launch wrote the q8_1 rows and the plan of the card's own groups
+        static const bool kr_dm = [] { const char* e = std::getenv("BASALT_KRATER_DM"); return e == nullptr || (std::atoi(e) & 1) != 0; }();
+        const bool kr_part = kr_dm && dm && !glue_on && !sh_fork && v_.dm_->vram < 0 && v_.tile_type(l) == 0 && n <= 8 &&
+                             basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
+        if (kr_on && ((ffn_hc_q8_n && v_.ar_on()) || kr_part) && !sh_read && sh_pair && wsg->native_type == kNativeI8Row &&
             wsu->native_type == kNativeI8Row && wsd->native_type == kNativeI8Row) {
             const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
             KraterShared k;
@@ -592,7 +625,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             k.gate = v_.sh_gate_; k.up = v_.sh_up_; k.g = v_.sh_g_; k.hq = v_.xq_; k.out = v_.shared_;
             k.k = (int) K; k.weights = v_.w_;
             static const int kr_comb = [] { const char* e = std::getenv("BASALT_KRATER_COMB"); return e == nullptr ? 3 : std::atoi(e); }();
-            if (n >= kr_comb) k.sum = v_.bo_;
+            if (n >= kr_comb && !dm) k.sum = v_.bo_;   // (dm: the combine adds the host's rows)
             k.n_tok = n; k.n_embd = (int) N; k.n_ff = (int) g.n_ff;
             if (krater_moe_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), k, (int64_t) n * K))
                 kr_sh = k;

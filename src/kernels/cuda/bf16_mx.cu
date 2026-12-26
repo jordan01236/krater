@@ -22,6 +22,14 @@ using v8f = basalt::gpu::wmma_v8f32;
 using v4u = unsigned __attribute__((ext_vector_type(4), aligned(4)));
 using gv4 = const __attribute__((address_space(1))) v4u;
 
+__device__ __forceinline__ basalt::gpu::kr_bf16 row_of(const uint16_t* p, int half) {   // this lane's values of the sixteen of its row
+    v4u a[basalt::gpu::kKrVals / 8];
+#pragma unroll
+    for (int i = 0; i < basalt::gpu::kKrVals / 8; ++i) a[i] = *(gv4*) (uintptr_t) (p + basalt::gpu::kr_from(half) + 8 * i);
+    basalt::gpu::kr_bf16 r;
+    __builtin_memcpy(&r, a, sizeof r);
+    return r;
+}
 __device__ __forceinline__ v16b row16(const uint16_t* p) {   // sixteen values of this lane's row
     v4u a[2];
     a[0] = *(gv4*) (uintptr_t) p;
@@ -44,34 +52,34 @@ __global__ void __launch_bounds__(kWavesB * 32) bf16_mx_kernel(const uint16_t* _
     if (t0 >= rows || n0 >= n_out) return;
     v8f acc[NT][NW];
     const uint16_t *px[NT], *pl[NT], *pw[NW];
-    v16b a[NT], l[NT], b[NW];
+    basalt::gpu::kr_bf16 a[NT], l[NT], b[NW];
 #pragma unroll
     for (int i = 0; i < NT; ++i) {
 #pragma unroll
         for (int j = 0; j < NW; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
         const size_t t = (size_t) min(t0 + i * 16 + r, rows - 1);
-        px[i] = x + t * K, a[i] = row16(px[i]);
-        if constexpr (LO) pl[i] = xl + t * K, l[i] = row16(pl[i]);
+        px[i] = x + t * K, a[i] = row_of(px[i], half);
+        if constexpr (LO) pl[i] = xl + t * K, l[i] = row_of(pl[i], half);
     }
 #pragma unroll
-    for (int j = 0; j < NW; ++j) pw[j] = w + (size_t) min(n0 + j * 16 + r, n_out - 1) * K, b[j] = row16(pw[j]);
+    for (int j = 0; j < NW; ++j) pw[j] = w + (size_t) min(n0 + j * 16 + r, n_out - 1) * K, b[j] = row_of(pw[j], half);
 #pragma unroll 1
     for (int k = 0; k < K; k += 16) {
         const int q = k + 16 < K ? k + 16 : 0;
-        v16b a2[NT], l2[NT], b2[NW];
+        basalt::gpu::kr_bf16 a2[NT], l2[NT], b2[NW];
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
-            a2[i] = row16(px[i] + q);
-            if constexpr (LO) l2[i] = row16(pl[i] + q);
+            a2[i] = row_of(px[i] + q, half);
+            if constexpr (LO) l2[i] = row_of(pl[i] + q, half);
         }
 #pragma unroll
-        for (int j = 0; j < NW; ++j) b2[j] = row16(pw[j] + q);
+        for (int j = 0; j < NW; ++j) b2[j] = row_of(pw[j] + q, half);
 #pragma unroll
         for (int i = 0; i < NT; ++i)
 #pragma unroll
             for (int j = 0; j < NW; ++j) {
-                acc[i][j] = basalt::gpu::kr_wmma_bf16(a[i], b[j], acc[i][j]);
-                if constexpr (LO) acc[i][j] = basalt::gpu::kr_wmma_bf16(l[i], b[j], acc[i][j]);
+                acc[i][j] = basalt::gpu::kr_mul_bf16(a[i], b[j], acc[i][j]);
+                if constexpr (LO) acc[i][j] = basalt::gpu::kr_mul_bf16(l[i], b[j], acc[i][j]);
             }
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
@@ -88,7 +96,7 @@ __global__ void __launch_bounds__(kWavesB * 32) bf16_mx_kernel(const uint16_t* _
             const int n = n0 + j * 16 + r;
 #pragma unroll
             for (int m = 0; m < 8; ++m) {
-                const int t = t0 + i * 16 + 2 * m + half;
+                const int t = t0 + i * 16 + basalt::gpu::kr_row(half, m);
                 if (t < rows && n < n_out) y[(size_t) t * ld + n] = add ? y[(size_t) t * ld + n] + acc[i][j][m] : acc[i][j][m];
             }
         }

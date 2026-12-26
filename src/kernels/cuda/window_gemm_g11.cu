@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
 #if defined(BASALT_HIP_KR)
     constexpr int kPartRows = 16 * kTiles, kParts = kWaves / SL, kOut = GLU ? kParts / 2 : kParts;   // parts of a block, parts of its output rows
     __shared__ float sums[kParts][SL][32][kTiles * 8];
-    const int w8 = threadIdx.x >> 5, wave = w8 % SL, part = w8 / SL, lane = threadIdx.x & 31, l16 = lane & 15;
+    const int w8 = threadIdx.x >> 5, wave = w8 % SL, part = w8 / SL, lane = threadIdx.x & 31, l16 = lane & 15, half = lane >> 4;
     int mi = 0;
     if constexpr (!GLU)
         while (mi + 1 < a.n && (int) blockIdx.x >= a.tile0[mi + 1]) ++mi;
@@ -119,30 +119,47 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             if (b >= nb) break;
+#if defined(BASALT_HIP_GFX12)
+            // a lane multiplies eight of its row's sixteen values: which eight is free, being the same for both sides
+            uint4 x[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = *(GLOBAL_PTR(uint4)) (xb + (xo + 128 * b + 32 * i + 16 * half));
+#else
             uint4 x[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) x[i] = *(GLOBAL_PTR(uint4)) (xb + (xo + 128 * b + 16 * i));
+#endif
             asm volatile("" ::: "memory");
             uint32_t s2[kTiles][2];
 #pragma unroll
             for (int t = 0; t < kTiles; ++t) s2[t][0] = scales2(s[b][t], 0), s2[t][1] = scales2(s[b][t], 1);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
+#if defined(BASALT_HIP_GFX12)
+                uint32_t ua[4];
+                order8(x[g].x, x[g].y, x[g].z, x[g].w, ua);
+#else
                 uint32_t ua[8];
                 order8(x[2 * g].x, x[2 * g].y, x[2 * g].z, x[2 * g].w, ua);
                 order8(x[2 * g + 1].x, x[2 * g + 1].y, x[2 * g + 1].z, x[2 * g + 1].w, ua + 4);
-                basalt::gpu::wmma_v16bf16 va;
-                __builtin_memcpy(&va, ua, 32);
+#endif
+                basalt::gpu::kr_bf16 va;
+                __builtin_memcpy(&va, ua, sizeof va);
 #pragma unroll
                 for (int t = 0; t < kTiles; ++t) {
                     const uint4 q = w[b][t][g >> 1];
+#if defined(BASALT_HIP_GFX12)
+                    uint32_t ub[4];
+                    codes8(half ? (g & 1 ? q.w : q.y) : (g & 1 ? q.z : q.x), ub);
+#else
                     uint32_t ub[8];
                     codes8(g & 1 ? q.z : q.x, ub);
                     codes8(g & 1 ? q.w : q.y, ub + 4);
-                    basalt::gpu::wmma_v16bf16 vb;
-                    __builtin_memcpy(&vb, ub, 32);
+#endif
+                    basalt::gpu::kr_bf16 vb;
+                    __builtin_memcpy(&vb, ub, sizeof vb);
                     const basalt::gpu::wmma_v8f32 zero = {0, 0, 0, 0, 0, 0, 0, 0};
-                    const basalt::gpu::wmma_v8f32 d = basalt::gpu::kr_wmma_bf16(va, vb, zero);
+                    const basalt::gpu::wmma_v8f32 d = basalt::gpu::kr_mul_bf16(va, vb, zero);
                     const float sc = half_of(s2[t][g >> 1], g & 1);
 #pragma unroll
                     for (int m = 0; m < 8; ++m) acc[t][m] = fmaf(d[m], sc, acc[t][m]);
@@ -167,7 +184,7 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
     const float sg = a.scale[mi] ? *a.scale[mi] : 1.0f, su = GLU && a.scale[1] ? *a.scale[1] : 1.0f;
 #pragma unroll
     for (int f = threadIdx.x; f < kOut * kTiles * 256; f += kWaves * 32) {
-        const int pt = f / (256 * kTiles), l = f / (8 * kTiles) % 32, r = f % (8 * kTiles), col = 2 * (r & 7) + (l >> 4);
+        const int pt = f / (256 * kTiles), l = f / (8 * kTiles) % 32, r = f % (8 * kTiles), col = basalt::gpu::kr_row(l >> 4, r & 7);
         const int64_t row = rowb + pt * kPartRows + (r >> 3) * 16 + (l & 15);
         if (col >= a.T || row >= a.rows[mi]) continue;
         const float gv = __fmul_rn(total(pt, l, r), sg);

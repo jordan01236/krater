@@ -1356,6 +1356,28 @@ __device__ __forceinline__ void kr_fp8x16_f16(uint4 w, std::uint32_t* o) {
         o[2 * q + 1] = kr_fp8x2_f16(v[q], 0x030c020cu);
     }
 }
+#if defined(BASALT_HIP_KR)
+// A lane's kKrVals codes of the sixteen at `p`, and as many F16 values: the matrix unit's operands.
+__device__ __forceinline__ basalt::gpu::kr_f16 kr_codes_f16(const std::uint8_t* p, int half) {
+    constexpr int kW = basalt::gpu::kKrVals / 4;
+    using words = std::uint32_t __attribute__((ext_vector_type(kW)));
+    const words v = *reinterpret_cast<const words*>(p + basalt::gpu::kr_from(half));
+    std::uint32_t o[2 * kW];
+#pragma unroll
+    for (int q = 0; q < kW; ++q) o[2 * q] = kr_fp8x2_f16(v[q], 0x010c000cu), o[2 * q + 1] = kr_fp8x2_f16(v[q], 0x030c020cu);
+    basalt::gpu::kr_f16 r;
+    __builtin_memcpy(&r, o, sizeof r);
+    return r;
+}
+__device__ __forceinline__ basalt::gpu::kr_f16 kr_vals_f16(const std::uint16_t* p, int half) {
+    uint4 v[basalt::gpu::kKrVals / 8];
+#pragma unroll
+    for (int q = 0; q < basalt::gpu::kKrVals / 8; ++q) v[q] = reinterpret_cast<const uint4*>(p + basalt::gpu::kr_from(half))[q];
+    basalt::gpu::kr_f16 r;
+    __builtin_memcpy(&r, v, sizeof r);
+    return r;
+}
+#endif
 __device__ __forceinline__ float kr_f16_to_f32(std::uint32_t h) { return (float) __builtin_bit_cast(_Float16, (std::uint16_t) h); }
 
 template <int NT>
@@ -1392,27 +1414,15 @@ __device__ __forceinline__ void hip_down_wmma11_body(const std::uint16_t* xn,
         v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 4
         for (int kk = 0; kk < kWarpK; kk += 16) {
-            const uint4 wp = *reinterpret_cast<const uint4*>(wptr + kk);
-            std::uint32_t wf[8];
-            kr_fp8x16_f16(wp, wf);
-            v16f16 va, vb;
-            __builtin_memcpy(&va, wf, 32);
-            uint4 xp[2];
-            if (xptr) {
-                const uint4* xp4 = reinterpret_cast<const uint4*>(xptr + kk);
-                xp[0] = xp4[0];
-                xp[1] = xp4[1];
-            } else {
-                xp[0] = make_uint4(0u, 0u, 0u, 0u);
-                xp[1] = make_uint4(0u, 0u, 0u, 0u);
-            }
-            __builtin_memcpy(&vb, xp, 32);
-            acc = basalt::gpu::kr_wmma_f16(va, vb, acc);
+            const basalt::gpu::kr_f16 va = kr_codes_f16(wptr + kk, l_half);
+            basalt::gpu::kr_f16 vb = {};
+            if (xptr) vb = kr_vals_f16(xptr + kk, l_half);
+            acc = basalt::gpu::kr_mul_f16(va, vb, acc);
         }
         asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
         if (l_row < nt) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) s_part[warp][l_row][l_half + 2 * i] = acc[i];
+            for (int i = 0; i < 8; ++i) s_part[warp][l_row][basalt::gpu::kr_row(l_half, i)] = acc[i];
         }
         __syncthreads();
         if (tid < nt * 16) {
@@ -1536,33 +1546,21 @@ __device__ __forceinline__ void hip_up_wmma11_body(const std::uint16_t* xn,
     v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int kk = 0; kk < 128; kk += 16) {
-        const uint4 wp = *reinterpret_cast<const uint4*>(wrow + kk);
-        std::uint32_t wf[8];
-        kr_fp8x16_f16(wp, wf);
-        v16f16 va, vb;
-        __builtin_memcpy(&va, wf, 32);
-        uint4 lp[2];
-        if (l_row < nt) {
-            const std::uint16_t* bp = &s_lo_f16[l_row][kh * 128 + kk];
-            lp[0] = *reinterpret_cast<const uint4*>(bp);
-            lp[1] = *reinterpret_cast<const uint4*>(bp + 8);
-        } else {
-            lp[0] = make_uint4(0u, 0u, 0u, 0u);
-            lp[1] = make_uint4(0u, 0u, 0u, 0u);
-        }
-        __builtin_memcpy(&vb, lp, 32);
-        acc = basalt::gpu::kr_wmma_f16(va, vb, acc);
+        const basalt::gpu::kr_f16 va = kr_codes_f16(wrow + kk, l_half);
+        basalt::gpu::kr_f16 vb = {};
+        if (l_row < nt) vb = kr_vals_f16(&s_lo_f16[l_row][kh * 128 + kk], l_half);
+        acc = basalt::gpu::kr_mul_f16(va, vb, acc);
     }
     asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
     if (kh == 1 && l_row < nt) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s_part[s][l_row][l_half + 2 * i] = acc[i];
+        for (int i = 0; i < 8; ++i) s_part[s][l_row][basalt::gpu::kr_row(l_half, i)] = acc[i];
     }
     __syncthreads();
     if (kh == 0 && l_row < nt) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int dd = l_half + 2 * i;
+            const int dd = basalt::gpu::kr_row(l_half, i);
             const int n = s * kHipWidth + d0 + dd;
             const float sum = acc[i] + s_part[s][l_row][dd];
             const float scale = hip_bf16_to_f32(up_scales[n]);

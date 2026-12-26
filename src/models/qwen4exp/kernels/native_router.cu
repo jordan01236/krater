@@ -21,6 +21,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "resident_plan.cuh"
 #include "basalt/gpu/runtime.hpp"
@@ -28,6 +30,7 @@
 #include "../../../kernels/cuda/krater_prefetch.cuh"
 #endif
 #include <cfloat>
+#include <type_traits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1014,6 +1017,8 @@ __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__
     }
 }
 
+#include "krater_router_ring.cuh"
+
 // logits another block of the launch has just written: read past the block's own cache
 struct KrFreshLogits {
     const float* p;
@@ -1023,12 +1028,12 @@ struct KrFreshLogits {
 };
 // One block takes four rows for up to four tokens: the rows' weights are read once or twice a window, not once a token.  Each
 // token's sums run in the order of the launch per token above, so the bits are the same.
-template <int REG, int KT, bool NORM, int NT>
+template <int REG, int KT, bool NORM, int NT, bool RING = false>
 __launch_bounds__(256, 2)
 __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0,
                                      float* __restrict__ y0, int n0, const uint16_t* __restrict__ w1,
                                      float* __restrict__ y1, int32_t* __restrict__ ids,
-                                     float* __restrict__ weights, ResidentPlanArgs p) {
+                                     float* __restrict__ weights, ResidentPlanArgs p, RouterRing q) {
     constexpr int R = 4, N = 2048, S = N / 512;   // S: the pairs of a thread
     const unsigned rows = (unsigned) ((n0 + 1 + R - 1) / R);
     if (blockIdx.x >= rows) {   // extra blocks: the next launch's weights
@@ -1118,6 +1123,10 @@ __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t
         if (lane < KT) s_ids[w * KT + lane] = mine;
     }
     __syncthreads();
+    if constexpr (RING) {
+        kr_ring_plan<NT, KT>(p, q, x, s_ids, t);
+        return;
+    }
     if (w != 0) return;
 
     constexpr int n = NT * KT;
@@ -1234,13 +1243,13 @@ void launch_hip_router_pair_plan_multi(const float* x, const uint16_t* w0, float
         for (int r = 0; r < 2; ++r) ahead.bytes[r] = (uint32_t) plan.next_bytes[r];
         const dim3 rows((unsigned) ((n0 + 1 + 3) / 4 + krater_prefetch_blocks(ahead)), n_tok > 4 ? 2u : 1u);
         switch (n_tok) {
-            case 2: krater_router_kernel<REG, KT, NORM, 2><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 3: krater_router_kernel<REG, KT, NORM, 3><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 4: krater_router_kernel<REG, KT, NORM, 4><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 5: krater_router_kernel<REG, KT, NORM, 5><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 6: krater_router_kernel<REG, KT, NORM, 6><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 7: if constexpr (7 * KT <= 64) krater_router_kernel<REG, KT, NORM, 7><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 8: if constexpr (8 * KT <= 64) krater_router_kernel<REG, KT, NORM, 8><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 2: krater_router_kernel<REG, KT, NORM, 2><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 3: krater_router_kernel<REG, KT, NORM, 3><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 4: krater_router_kernel<REG, KT, NORM, 4><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 5: krater_router_kernel<REG, KT, NORM, 5><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 6: krater_router_kernel<REG, KT, NORM, 6><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 7: if constexpr (7 * KT <= 64) krater_router_kernel<REG, KT, NORM, 7><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
+            case 8: if constexpr (8 * KT <= 64) krater_router_kernel<REG, KT, NORM, 8><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, RouterRing{}); return;
             default: break;
         }
     }
@@ -1254,6 +1263,41 @@ void launch_hip_router_pair_plan_multi(const float* x, const uint16_t* w0, float
         case 8: if constexpr (8 * KT <= 64) hip_router_bf16_pair_plan_multi_kernel<REG, KT, NORM, 8><<<grid, block, 0, cs>>>(x, w0, y0, n0, w1, y1, n_in, ids, weights, plan); break;
         default: throw std::invalid_argument("native router (bf16 pair plan multi): unsupported n_tok");
     }
+}
+template <int REG, int KT, bool NORM>
+void launch_router_ring(const float* x, const uint16_t* w0, float* y0, int n0, const uint16_t* w1, float* y1, int n_tok, int32_t* ids,
+                        float* weights, const ResidentPlanArgs& plan, const RouterRing& ring, cudaStream_t cs) {
+    KraterPrefetch ahead;
+    for (int r = 0; r < 2; ++r) ahead.bytes[r] = (uint32_t) plan.next_bytes[r];
+    const dim3 grid((unsigned) ((n0 + 1 + 3) / 4 + krater_prefetch_blocks(ahead)), n_tok > 4 ? 2u : 1u), block(256);
+    switch (n_tok) {
+#define KR_RING(NT) case NT: if constexpr (NT * KT <= 64) krater_router_kernel<REG, KT, NORM, NT, true><<<grid, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan, ring); break;
+        KR_RING(1) KR_RING(2) KR_RING(3) KR_RING(4) KR_RING(5) KR_RING(6) KR_RING(7) KR_RING(8)
+#undef KR_RING
+        default: break;
+    }
+}
+bool native_router_ring_ok(int n_expert, int k, int n_in, int n_tok) {
+    return basalt::gpu::kr_card("moe") && n_in == 2048 && ((n_expert == 256 && k == 8) || (n_expert == 512 && k == 10)) && n_tok >= 1 &&
+           n_tok <= 8 && n_tok * k <= 64;
+}
+void native_router_bf16_pair_ring(const float* x, const uint16_t* w_router, float* logits, int n_expert, const uint16_t* w_gate,
+                                  float* gate_out, int n_in, int n_tok, int32_t* ids, float* weights, int k, bool norm,
+                                  const ResidentPlanArgs& plan, const RouterRing& ring, void* stream) {
+    if (!stream || !x || !w_router || !w_gate || !gate_out || !native_router_ring_ok(n_expert, k, n_in, n_tok) ||
+        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) || !valid(weights, (size_t) n_tok * k * 4) ||
+        plan.res == nullptr || ring.plan == nullptr || ring.ring_m == nullptr || ring.x_m == nullptr || ring.host_seq_m == nullptr ||
+        ring.peer_seq_m == nullptr)
+        throw std::invalid_argument("native router (bf16 pair ring): invalid arguments");
+    auto cs = static_cast<cudaStream_t>(stream);
+    const auto go = [&](auto nrm) {
+        constexpr bool NORM = decltype(nrm)::value;
+        if (n_expert == 256) launch_router_ring<8, 8, NORM>(x, w_router, logits, n_expert, w_gate, gate_out, n_tok, ids, weights, plan, ring, cs);
+        else launch_router_ring<16, 10, NORM>(x, w_router, logits, n_expert, w_gate, gate_out, n_tok, ids, weights, plan, ring, cs);
+    };
+    if (norm) go(std::true_type{});
+    else go(std::false_type{});
+    if (const auto error = cudaGetLastError(); error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_router_bf16_pair_plan_t1(const float* x, const uint16_t* w_router, float* logits, int n_expert,
                                      const uint16_t* w_gate, float* gate_out, int n_in, int32_t* ids, float* weights,

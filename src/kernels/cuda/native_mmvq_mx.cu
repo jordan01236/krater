@@ -552,7 +552,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         };
         static const bool as_was = std::getenv("BASALT_KRATER_MMVQ_LOADS") != nullptr && std::getenv("BASALT_KRATER_MMVQ_LOADS")[0] == '0';   // measuring
         if (as_was) width(std::integral_constant<int, 0>{});
-        else if (n_in >= 4096) width(std::integral_constant<int, 1>{});
+        else if (n_in >= 4096 || (ncols > 2 && basalt::gpu::kr_gfx_major() == 12)) width(std::integral_constant<int, 1>{});   // RDNA4 waits most with four columns
         else width(std::integral_constant<int, 0>{});   // alone the bundled loads win here too, in the engine's window they lost
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
             throw std::runtime_error(std::string("native MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
@@ -741,6 +741,7 @@ bool native_mxfp8_mmvq_relu2_q8(const void* weights, const void* x_q8_1, void* y
     };
     if (ncols == 1) go(mxfp8_mmvq_dot_kernel<1, false, true>, 1);
     else if (ncols == 2) go(mxfp8_mmvq_dot_kernel<2, false, true>, 2);
+    else if (basalt::gpu::kr_gfx_major() == 12) go(mxfp8_mmvq_dot_kernel<4, false, true, 1>, 4);
     else go(mxfp8_mmvq_dot_kernel<4, false, true>, 4);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("native MXFP8 MMVQ with a squared ReLU: ") + cudaGetErrorString(e));

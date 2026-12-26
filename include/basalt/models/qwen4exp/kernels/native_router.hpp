@@ -47,6 +47,22 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 void native_router_bf16_pair_plan_t1(const float* x, const uint16_t* w_router, float* logits, int n_expert,
                                      const uint16_t* w_gate, float* gate_out, int n_in, int32_t* ids, float* weights,
                                      int k, bool norm, const ResidentPlanArgs& plan, void* stream);
+/// The same launch with experts out of VRAM: router, shared gate, picks, the card's own plan (dec_moe.hpp's DmPlan), the
+/// ring's header, the FFN input for the host where it has entries, and its doorbell: dm_route_kernel's outputs of mode 0
+/// for one card, without the q8_1 rows (the read before writes them).  1..8 tokens, n_tok * k <= 64, n_in 2048.
+struct RouterRing {
+    struct DmPlan* plan = nullptr;
+    struct DmRing* ring_m = nullptr;
+    float* x_m = nullptr;
+    uint32_t *host_seq_m = nullptr, *peer_seq_m = nullptr;
+    uint32_t ring = 0;
+    int layer = 0;
+};
+bool native_router_ring_ok(int n_expert, int k, int n_in, int n_tok);
+void native_router_bf16_pair_ring(const float* x, const uint16_t* w_router, float* logits, int n_expert,
+                                  const uint16_t* w_gate, float* gate_out, int n_in, int n_tok, int32_t* ids,
+                                  float* weights, int k, bool norm, const ResidentPlanArgs& plan, const RouterRing& ring,
+                                  void* stream);
 /// Small-window (2..8 tokens, n_tok * k <= 64) fused BF16 router + shared-expert gate GEMV + resident plan.
 void native_router_bf16_pair_plan_multi(const float* x, const uint16_t* w_router, float* logits, int n_expert,
                                         const uint16_t* w_gate, float* gate_out, int n_in, int n_tok, int32_t* ids,

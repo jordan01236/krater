@@ -531,6 +531,29 @@ __device__ __forceinline__ Half kr_half_operand(const V& v) {
     return __builtin_bit_cast(Half, o);
 }
 #endif
+// The same products without a rearrangement, for the hot kernels: a lane loads kKrVals values of its row from kr_from(half) on
+// (gfx11: all sixteen; gfx12: its own eight), and register e of the result is row kr_row(half, e), half = lane >> 4.
+#if defined(BASALT_HIP_GFX12)
+constexpr int kKrVals = 8;
+using kr_f16 = _Float16 __attribute__((ext_vector_type(8)));
+using kr_bf16 = __bf16 __attribute__((ext_vector_type(8)));
+using kr_i8 = int __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ constexpr int kr_from(int half) { return half * 8; }
+__device__ __forceinline__ constexpr int kr_row(int half, int e) { return half * 8 + e; }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_f16(kr_f16 a, kr_f16 b, const Acc& c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c); }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_bf16(kr_bf16 a, kr_bf16 b, const Acc& c) { return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c); }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_i8(kr_i8 a, kr_i8 b, const Acc& c) { return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false); }
+#else
+constexpr int kKrVals = 16;
+using kr_f16 = _Float16 __attribute__((ext_vector_type(16)));
+using kr_bf16 = __bf16 __attribute__((ext_vector_type(16)));
+using kr_i8 = int __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ constexpr int kr_from(int) { return 0; }
+__device__ __forceinline__ constexpr int kr_row(int half, int e) { return half + 2 * e; }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_f16(kr_f16 a, kr_f16 b, const Acc& c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_bf16(kr_bf16 a, kr_bf16 b, const Acc& c) { return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c); }
+template <class Acc> __device__ __forceinline__ Acc kr_mul_i8(kr_i8 a, kr_i8 b, const Acc& c) { return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false); }
+#endif
 template <class V, class Acc>
 __device__ __forceinline__ Acc kr_wmma_f16(const V& a, const V& b, const Acc& c) {
 #if defined(BASALT_HIP_GFX12)

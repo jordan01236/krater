@@ -49,7 +49,7 @@ __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
     using v4u16 = uint16_t __attribute__((ext_vector_type(4)));
-    using gv4 = const __attribute__((address_space(1))) v4i32;
+    using gop = const __attribute__((address_space(1))) basalt::gpu::kr_i8;   // a lane's values of a step's sixteen
     using gh4 = const __attribute__((address_space(1))) v4u16;
     using gh = const __attribute__((address_space(1))) uint16_t;
     constexpr int S = K / (W * 128), ST = W * 8;   // steps, and a step in 16-byte words
@@ -60,14 +60,14 @@ __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x
     const uint8_t *codes = segs.s[si].codes, *scales = segs.s[si].scales;
     float* const y = segs.s[si].y;
     const int64_t ld = segs.s[si].ld_y;
-    gv4* const w = (gv4*) (uintptr_t) (codes + (size_t) (g + l) * K + warp * 128);
-    gv4* const xc = (gv4*) (uintptr_t) (x + (size_t) l * K + warp * 128);
+    const uintptr_t w = (uintptr_t) (codes + (size_t) (g + l) * K + warp * 128 + basalt::gpu::kr_from(half));
+    const uintptr_t xc = (uintptr_t) (x + (size_t) l * K + warp * 128 + basalt::gpu::kr_from(half));
     gh4* const xs = (gh4*) (uintptr_t) (x + (size_t) t_cnt * K) + ((size_t) l * K + warp * 128) / 128;
-    v4i32 a[2][8];
+    basalt::gpu::kr_i8 a[2][8];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) a[i][j] = __builtin_nontemporal_load(w + i * ST + j);
+        for (int j = 0; j < 8; ++j) a[i][j] = __builtin_nontemporal_load((gop*) (w + (size_t) (i * ST + j) * 16));
     float acc[8] = {};
 #pragma unroll 1
     for (int i2 = 0; i2 < S; i2 += 2)
@@ -75,7 +75,7 @@ __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x
         for (int ii = 0; ii < 2; ++ii) {
             const int i = i2 + ii;
             if (i >= S) break;
-            v4i32 b[8] = {};
+            basalt::gpu::kr_i8 b[8] = {};
             float s[4] = {};
             if (l < T && l < t_cnt) {
                 const v4u16 h = xs[i * W];
@@ -85,24 +85,24 @@ __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x
                     s[c] = (float) __builtin_bit_cast(_Float16, hc);
                 }
 #pragma unroll
-                for (int j = 0; j < 8; ++j) b[j] = xc[i * ST + j];
+                for (int j = 0; j < 8; ++j) b[j] = *(gop*) (xc + (size_t) (i * ST + j) * 16);
             }
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-                d = basalt::gpu::kr_wmma_i8(a[ii][2 * c], b[2 * c], d);
-                d = basalt::gpu::kr_wmma_i8(a[ii][2 * c + 1], b[2 * c + 1], d);
+                d = basalt::gpu::kr_mul_i8(a[ii][2 * c], b[2 * c], d);
+                d = basalt::gpu::kr_mul_i8(a[ii][2 * c + 1], b[2 * c + 1], d);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[e] = fmaf(s[c], (float) d[e], acc[e]);
             }
             if (i + 2 < S)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) a[ii][j] = __builtin_nontemporal_load(w + (i + 2) * ST + j);
+                for (int j = 0; j < 8; ++j) a[ii][j] = __builtin_nontemporal_load((gop*) (w + (size_t) ((i + 2) * ST + j) * 16));
         }
     asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
     if (l < T)
 #pragma unroll
-        for (int e = 0; e < 8; ++e) part[warp][l][half + 2 * e] = acc[e];
+        for (int e = 0; e < 8; ++e) part[warp][l][basalt::gpu::kr_row(half, e)] = acc[e];
     __syncthreads();
     if (tid < T * 16 && (tid >> 4) < t_cnt) {
         const int t = tid >> 4, r = tid & 15;
@@ -158,10 +158,27 @@ __global__ void __launch_bounds__(W * 32) dq4_kernel(const int8_t* __restrict__ 
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
     using v4u16 = uint16_t __attribute__((ext_vector_type(4)));
-    using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
-    using gv4 = const __attribute__((address_space(1))) v4i32;
+    using gop = const __attribute__((address_space(1))) basalt::gpu::kr_i8;   // a lane's values of a step's sixteen
     using gh4 = const __attribute__((address_space(1))) v4u16;
-    using gh8 = const __attribute__((address_space(1))) v8f16;
+    struct Scales {   // the result's rows' own, in its registers' order (stored: the even rows' eight, then the odd ones')
+#if defined(BASALT_HIP_GFX12)
+        using v4f16 = _Float16 __attribute__((ext_vector_type(4)));
+        v4f16 h[2];
+        __device__ __forceinline__ _Float16 at(int e) const { return h[e & 1][e >> 1]; }
+        __device__ __forceinline__ void load(uintptr_t p, int half) {
+            using g4 = const __attribute__((address_space(1))) v4f16;
+            h[0] = __builtin_nontemporal_load((g4*) (p + half * 8)), h[1] = __builtin_nontemporal_load((g4*) (p + 16 + half * 8));
+        }
+#else
+        using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
+        v8f16 h;
+        __device__ __forceinline__ _Float16 at(int e) const { return h[e]; }
+        __device__ __forceinline__ void load(uintptr_t p, int half) {
+            using g8 = const __attribute__((address_space(1))) v8f16;
+            h = __builtin_nontemporal_load((g8*) (p + half * 16));
+        }
+#endif
+    };
     constexpr int S = K / (W * 128);
     __shared__ float part[W][16][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l = lane & 15, half = lane >> 4;
@@ -169,23 +186,23 @@ __global__ void __launch_bounds__(W * 32) dq4_kernel(const int8_t* __restrict__ 
     while (g >= segs.s[si].rows) g -= segs.s[si++].rows;
     float* const y = segs.s[si].y;
     const int64_t ld = segs.s[si].ld_y;
-    gv4* const w = (gv4*) (uintptr_t) (segs.s[si].codes + (size_t) (g + l) * (K / 2) + warp * 64);
-    gh8* const ws = (gh8*) (uintptr_t) (segs.s[si].scales + (size_t) (g / 16) * K + warp * 128 + half * 16);
-    gv4* const xc = (gv4*) (uintptr_t) (x + (size_t) l * K + warp * 128);
+    const uintptr_t w = (uintptr_t) (segs.s[si].codes + (size_t) (g + l) * (K / 2) + warp * 64 + basalt::gpu::kr_from(half));
+    const uintptr_t ws = (uintptr_t) (segs.s[si].scales + (size_t) (g / 16) * K + warp * 128);
+    const uintptr_t xc = (uintptr_t) (x + (size_t) l * K + warp * 128 + basalt::gpu::kr_from(half));
     gh4* const xs = (gh4*) (uintptr_t) (x + (size_t) t_cnt * K) + ((size_t) l * K + warp * 128) / 128;
-    v4i32 a[2][4];   // two steps ahead, not all of them: with every step in registers the wide kernel spills
-    v8f16 as[2][4];
+    basalt::gpu::kr_i8 a[2][4];   // two steps ahead, not all of them: with every step in registers the wide kernel spills
+    Scales as[2][4];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            a[i][c] = __builtin_nontemporal_load(w + i * W * 4 + c);
-            as[i][c] = __builtin_nontemporal_load(ws + (i * W * 4 + c) * 2);
+            a[i][c] = __builtin_nontemporal_load((gop*) (w + (size_t) (i * W * 4 + c) * 16));
+            as[i][c].load(ws + (size_t) (i * W * 4 + c) * 32, half);
         }
     float acc[8] = {};
 #pragma unroll
     for (int i = 0; i < S; ++i) {
-        v4i32 b[8] = {};
+        basalt::gpu::kr_i8 b[8] = {};
         float s[4] = {};
         if (l < T && l < t_cnt) {
             const v4u16 h = xs[i * W];
@@ -195,31 +212,31 @@ __global__ void __launch_bounds__(W * 32) dq4_kernel(const int8_t* __restrict__ 
                 s[c] = (float) __builtin_bit_cast(_Float16, hc);
             }
 #pragma unroll
-            for (int j = 0; j < 8; ++j) b[j] = xc[i * W * 8 + j];
+            for (int j = 0; j < 8; ++j) b[j] = *(gop*) (xc + (size_t) (i * W * 8 + j) * 16);
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const v4i32 lo = (a[i & 1][c] << 4) & (int) 0xf0f0f0f0, hi = a[i & 1][c] & (int) 0xf0f0f0f0;
+            const basalt::gpu::kr_i8 lo = (a[i & 1][c] << 4) & (int) 0xf0f0f0f0, hi = a[i & 1][c] & (int) 0xf0f0f0f0;
             v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-            d = basalt::gpu::kr_wmma_i8(lo, b[2 * c], d);
-            d = basalt::gpu::kr_wmma_i8(hi, b[2 * c + 1], d);
+            d = basalt::gpu::kr_mul_i8(lo, b[2 * c], d);
+            d = basalt::gpu::kr_mul_i8(hi, b[2 * c + 1], d);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const _Float16 sw = as[i & 1][c][e];
+                const _Float16 sw = as[i & 1][c].at(e);
                 acc[e] = fmaf(s[c] * (float) d[e], (float) sw, acc[e]);
             }
         }
         if (i + 2 < S)
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                a[i & 1][c] = __builtin_nontemporal_load(w + (i + 2) * W * 4 + c);
-                as[i & 1][c] = __builtin_nontemporal_load(ws + ((i + 2) * W * 4 + c) * 2);
+                a[i & 1][c] = __builtin_nontemporal_load((gop*) (w + (size_t) ((i + 2) * W * 4 + c) * 16));
+                as[i & 1][c].load(ws + (size_t) ((i + 2) * W * 4 + c) * 32, half);
             }
     }
     // every lane stores, also those past T: under `if (l < T)` the compiler computes the masks above for those lanes only, and
     // the instruction reads all 16 rows whatever lanes are active
 #pragma unroll
-    for (int e = 0; e < 8; ++e) part[warp][l][half + 2 * e] = acc[e];
+    for (int e = 0; e < 8; ++e) part[warp][l][basalt::gpu::kr_row(half, e)] = acc[e];
     __syncthreads();
     if (tid < T * 16 && (tid >> 4) < t_cnt) {
         const int t = tid >> 4, r = tid & 15;
