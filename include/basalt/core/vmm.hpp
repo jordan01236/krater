@@ -32,6 +32,9 @@ bool release_range(uint8_t* va, uint64_t bytes);
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
 /// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
+/// After ranges were unmapped or mapped again: has the driver drop the addresses the card remembers. On Linux the kernel driver
+/// does that when a process allocates or frees device memory, and not for these mappings; nothing elsewhere.
+void flush_addresses();
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that
 /// `map_handle` can put under several ranges at once, so they share its bytes.  `release` drops the caller's reference;
 /// the memory is freed once every mapping of it is gone too.

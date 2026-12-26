@@ -20,6 +20,9 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <functional>
+#include <cstring>
+#include <unistd.h>
 #include <cstdlib>
 #include <cublas_v2.h>
 
@@ -307,6 +310,36 @@ void PromptPath::use(int s) {
     w_->io = pass_io_[(size_t) s];
 }
 
+// A test (BASALT_KRATER_TIERCHECK=1): every expert the tier says is on the card against its RAM copy, and the card's table.
+static void tier_check(core::ExpertTier* tier, int NL, int NE, const std::function<size_t(int)>& bytes, cudaStream_t st, const char* when) {
+    static const bool on = std::getenv("BASALT_KRATER_TIERCHECK") != nullptr;
+    if (!on) return;
+    cudaStreamSynchronize(st);
+    int dev = 0, bad = 0, late = 0, again = 0;
+    std::string list;
+    std::vector<uint8_t> v;
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NE; ++e) {
+            const uint8_t *d = tier->locate(l, e).dev, *h = tier->host_blob(l, e);
+            if (!d || !h) continue;
+            ++dev;
+            v.resize(bytes(l));
+            cudaMemcpy(v.data(), d, v.size(), cudaMemcpyDeviceToHost);
+            if (std::memcmp(v.data(), h, v.size()) == 0) continue;
+            size_t at = 0, zero = 0;
+            while (v[at] == h[at]) ++at;
+            for (const uint8_t b : v) zero += b == 0;
+            usleep(20000);
+            cudaMemcpy(v.data(), d, v.size(), cudaMemcpyDeviceToHost);
+            late += std::memcmp(v.data(), h, v.size()) == 0;
+            cudaMemcpy((void*) d, h, v.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(v.data(), d, v.size(), cudaMemcpyDeviceToHost);
+            again += std::memcmp(v.data(), h, v.size()) == 0;
+            if (bad++ < 6) list += " " + std::to_string(l) + "/" + std::to_string(e) + " from byte " + std::to_string(at) + " of " + std::to_string(v.size()) + " (" + std::to_string(zero) + " zero, slot at " + std::to_string((d - tier->locate_base()) >> 20) + " MiB)";
+        }
+    basalt::log::info("basalt mistral5", "TIERCHECK %s: %d experts on the card, %d wrong (%d right after a wait, %d after another copy)%s", when, dev, bad, late, again, list.c_str());
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
@@ -323,6 +356,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     tier->settle();
+    if (const char* e = std::getenv("BASALT_KRATER_NOROOM"); e && std::atoi(e) == 2) {   // a test: windows with nothing lent before
+        windows = true;
+        return true;
+    }
+    tier_check(tier, NL, NE, [&](int l) { return (size_t) m_.pack().experts[(size_t) l].blob_bytes; }, st, "before the lend");
     uint8_t* loan = nullptr;   // Krater: the block that held expert copies while decoding; the buffers are carved from it
     size_t loan_b = 0;
     if (!tier->borrow_ext(loan, loan_b)) loan = nullptr, loan_b = 0;
@@ -444,6 +482,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
+    static const int no_room = [] { const char* e = std::getenv("BASALT_KRATER_NOROOM"); return e ? std::atoi(e) : 0; }();   // a test: 1 = as if the lend was not enough
+    if (no_room == 1) return fallback();
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = chosen;
@@ -597,7 +637,10 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
         err.clear();
     }
     tier->grow();
+    const auto size = [&](int l) { return (size_t) m_.pack().experts[(size_t) l].blob_bytes; };
+    tier_check(tier, m_.geo().n_moe, m_.geo().n_expert, size, st, "handed back");
     if (!m_.experts()->prompt_begin(st, err)) return false;
+    tier_check(tier, m_.geo().n_moe, m_.geo().n_expert, size, st, "tables written");
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
     return false;

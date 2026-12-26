@@ -267,6 +267,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     }
     live_slots_ = slots_within(mapped_bytes());
     // attribution: what latched since the last checkpoint belongs to the interval ending here
+    vmm::flush_addresses();
     cuda_checkpoint("the expert cache shrank");
     return true;
 }
@@ -289,6 +290,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         ++mapped_segs_;
     }
     live_slots_ = slots_within(mapped_bytes());
+    vmm::flush_addresses();
     return true;
 }
 

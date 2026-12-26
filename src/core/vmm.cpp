@@ -6,8 +6,10 @@
 
 #if defined(BASALT_BACKEND_HIP)
 
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -104,6 +106,16 @@ uint64_t granularity() {
     return g >= kMinGran ? (uint64_t) g : ((kMinGran + (uint64_t) g - 1) / (uint64_t) g) * (uint64_t) g;
 }
 
+void flush_addresses() {
+#if defined(__linux__)
+    static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_VAFLUSH"); return !e || *e != '0'; }();
+    void* p = nullptr;
+    if (!on || hipDeviceSynchronize() != hipSuccess) return;
+    if (hipMalloc(&p, (size_t) 16 << 20) == hipSuccess) (void) hipFree(p);
+    else (void) hipGetLastError();
+#endif
+}
+
 uint64_t host_granularity() { return 0; }
 bool host_mappable(int /*dev*/) { return false; }
 uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped) { mapped = 0; return nullptr; }
@@ -133,8 +145,11 @@ bool release_range(uint8_t* va, uint64_t bytes) {
     return false;
 }
 
+static std::atomic<bool> g_unmapped{false};   // a range lost its memory since the last flush
+
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     if (out_of_memory) *out_of_memory = false;
+    if (g_unmapped.exchange(false)) flush_addresses();   // before an address can mean other memory
     const int dev = current_device();
     const hipMemAllocationProp prop = device_prop(dev);
     hipMemGenericAllocationHandle_t h{};
@@ -165,6 +180,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     if (va == nullptr || bytes == 0 || handle == 0) return false;
     const hipError_t ru = hipMemUnmap(va, (size_t) bytes);
+    g_unmapped = true;
     if (ru != hipSuccess) {
         basalt::log::warn("basalt memory", "hipMemUnmap failed: %s (%d) for %llu B", hipGetErrorString(ru), (int) ru,
                           (unsigned long long) bytes);
@@ -530,6 +546,8 @@ bool release(unsigned long long handle) {
     basalt::log::error("basalt memory", "cuMemRelease failed: %s (%d)", error_name(r), (int) r);
     return false;
 }
+
+void flush_addresses() {}
 
 }  // namespace basalt::core::vmm
 
