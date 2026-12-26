@@ -62,9 +62,10 @@ Ryzen 7 5700X machine on PCIe 3.0 x16. Reading depends on the prompt's length.
 | Qwen4 35B-A3B NVFP4, 256K context | 249-259 | 5,050 / 9,926 | 284 | 5,938 / 6,295 |
 | Mistral 5 Nano MXFP4 | 121-127 | 3,276 / 4,126 | 112-119 | 2,339 / 2,971 |
 | Muse Glimmer 1.5 30B NVFP4 | | | 105-122 | 1,163 / 1,148 |
-| DeepSeek-V4.1-Flash IQ2_XXS, `BUS=1` and `DISK_SKIP=0.2` | 31-33 | 441-480 / 883 | | |
+| DeepSeek-V4.1-Flash IQ2_XXS, `BUS=1` and `DISK_SKIP=0.2` | 31-33 | 441-483 / 836-883 | | |
 
-DeepSeek's prompt speed is set by the SSD (6.9 GB/s). On the RX 7900 XT, Qwen4 ran with the HIP 7.13 runtime; Glimmer and Nano ran with
+DeepSeek's prompt speed is set by the SSD (6.9 GB/s). Source code reads slower than plain text, as it asks for more
+different experts: 583 at 8K and 755 at 18K, against 609-653 at 9-10K and 836-883 at 26-28K. On the RX 7900 XT, Qwen4 ran with the HIP 7.13 runtime; Glimmer and Nano ran with
 7.0.2, because Glimmer crashed twice when the 7.13 runtime was combined with the 7.0.2 libraries.
 
 ## Known
