@@ -38,7 +38,7 @@ constexpr int kShortChunk = 1024;                  // ... in chunks of this many
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
-/// kAheadPairs, or BASALT_KRATER_AHEAD_PAIRS. AMD cards take 16000: with most experts in the file alone a prompt of 2000
+/// kAheadPairs, or BASALT_KRATER_AHEAD_PAIRS. AMD cards take 12000: with most experts in the file alone a prompt of 1500
 /// tokens gains from it too, the drive reads on through the attention and across the layers (RX 9070 XT, 3785 tokens: 207
 /// to 260 tokens/s).
 inline int64_t ahead_pairs() {
@@ -46,7 +46,7 @@ inline int64_t ahead_pairs() {
         const char* e = std::getenv("BASALT_KRATER_AHEAD_PAIRS");
         const long long n = e ? std::atoll(e) : 0;
 #if defined(BASALT_BACKEND_HIP)
-        return n > 0 ? (int64_t) n : (int64_t) 16000;
+        return n > 0 ? (int64_t) n : (int64_t) 12000;
 #else
         return n > 0 ? (int64_t) n : kAheadPairs;
 #endif
