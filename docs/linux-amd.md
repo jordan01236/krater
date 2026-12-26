@@ -18,3 +18,6 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_BACKEND=HIP -DB
 Known: `ds41_prefill_attn_parity`, `ds41_attn_mqa_parity`, `ds41_attn_index_parity`, `ds41_prefill_index_parity` and
 `ds41_q_path_parity` report failures on `gfx1201`. The packed (`fp8`) cache cases fail against the CPU reference; the fp16 attention
 cases pass. DeepSeek was only checked with `--kv fp16`.
+
+Mistral 5 Nano (MXFP4) does not run on `gfx1201`: the engine stops with GPU page faults after a few answers, with and without the
+`.mtp` drafter. It works on `gfx1100`.
