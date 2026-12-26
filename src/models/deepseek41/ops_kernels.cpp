@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels.cpp - the layer ops built from the kernel groups' entry points: attention
 // (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here. With
 // gpu-mode split one instance runs one card: it allocates only its own layers' state, on that card's device.
+#include "basalt/gpu/stream_fork.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -703,25 +704,28 @@ public:
 
         // window latents, beside the query path: one product over every row, each segment's rows into its ring
         kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
-        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        // one chain where forks do not pay (gpu/stream_fork.hpp): the branches' work goes on the main stream, in this order
+        const bool forks = basalt::gpu::stream_forks_pay();
+        const cudaStream_t b0 = forks ? br_[0] : ms, b1 = forks ? br_[1] : ms;
+        if (!after(ms, b0, br_ev_[0])) return failed("attention branch");
+        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, b0);
         if (n_segs == 1) {
             kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                      seg[0]->ring_[il], fmt_, br_[0]);
+                      seg[0]->ring_[il], fmt_, b0);
         } else {
             KvWindowBatch kb;
             for (int i = 0; i < n_segs; ++i) {
                 kb.ring[i] = seg[i]->ring_[il];
                 for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
             }
-            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, b0);
         }
 
         // the compressor and the indexer's head weights read only x: beside the query path as well
         const int ks = ratio ? kv_source(il) : -1;
         const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
         if (compressing || indexing) {
-            if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+            if (!after(ms, b1, br_ev_[1])) return failed("attention branch");
         }
         if (compressing) {
             if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
@@ -732,8 +736,8 @@ public:
             for (int i = 0; i < n_segs; ++i) {
                 const CompressArgs ca = seg[i]->compress_args(il);
                 const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
-                else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
+                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], b1);
+                else compress(ca, xs, dpos(i), 1, cws_, b1);
             }
         }
         IndexerArgs ia;
@@ -758,7 +762,7 @@ public:
             ia.cand_n = cand_n_ + row0[i];
             ia.out_ids = ids_ + (size_t) row0[i] * kTopK;
             ia.out_n = idn_ + row0[i];
-            indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);
+            indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, b1);
         };
         if (indexing) index_seg(0);
 
@@ -768,14 +772,14 @@ public:
         if (indexing) {
             // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
             // head weights follow the last selection on the same branch (one workspace)
-            if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
+            if (!after(ms, b1, br_ev_[2])) return failed("attention branch");
             for (int i = 0; i < n_segs; ++i) {
                 if (i > 0) index_seg(i);
-                indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+                indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, b1);
             }
         }
         q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
-        if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+        if (!after(b0, ms, br_ev_[4]) || ((compressing || indexing) && !after(b1, ms, br_ev_[5])))
             return failed("attention branch");
         const int sel = ratio ? kTopK : 0;
         if (n_segs == 1) {
@@ -862,7 +866,7 @@ public:
             // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
             // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
             // each layer orders their reuse; the other plans travel in a kernel's parameters
-            if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+            if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, 2 * kLookupK * 4, kMapped) ||
                 !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
@@ -942,6 +946,34 @@ public:
         if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
     }
 
+    void stage_weights(int T, const float* w, void* stream) override {
+        if (disk_skip() > 0.f) copy_words(w, d_ids_host_ + kLookupK, T * g_.n_used, stream);   // before the ids, which say that all of it landed
+    }
+    // BASALT_KRATER_DISK_SKIP=W (0: off; CHANGES THE ANSWERS): a decode window leaves out a routed expert that is only in the file when it
+    // carries less than W of its token's routing weight, so a token waits for the SSD only for experts that count. The weight is lost.
+    static float disk_skip() {
+        static const float w = [] { const char* e = std::getenv("BASALT_KRATER_DISK_SKIP"); return e ? (float) std::atof(e) : 0.f; }();
+        return w;
+    }
+    // the output row of a left out expert: the lossy flags' own, or this one (null when it could not be had: skip_light then does nothing)
+    float* zeros_ = nullptr;
+    const float* zero_row() const { return tier_->zero_row() ? tier_->zero_row() : zeros_; }
+    void skip_light(int tl, int T) {
+        if (disk_skip() <= 0.f || (!zero_row() && !alloc((void**) &zeros_, (size_t) g_.n_embd * 4))) return;
+        const int K = g_.n_used;
+        const float* w = reinterpret_cast<const float*>(h_ids_ + kLookupK);
+        for (int t = 0; t < T; ++t) {
+            float sum = 0.f;
+            for (int k = 0; k < K; ++k) sum += w[t * K + k];
+            for (int k = 0; k < K; ++k) {
+                int32_t& e = h_ids_[t * K + k];
+                if (e < 0 || e >= g_.n_expert || w[t * K + k] >= disk_skip() * sum) continue;
+                const core::ExpertTier::Source at = tier_->locate(tl, e);
+                if (!at.dev && !at.peer && !at.pinned) e = -1;
+            }
+        }
+    }
+
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
@@ -950,6 +982,7 @@ public:
                         std::string& err) override {
         if (!ensure_tier(err)) return false;
         stage_rows(1, x, stream);
+        stage_weights(1, w, stream);
         stage_ids(1, ids, stream);
         return routed_experts_staged(il, x, ids, w, out, stream, err);
     }
@@ -1001,6 +1034,7 @@ public:
             armed.peer = peer;
         }
         await_ids(st, T * K);
+        skip_light(tl, T);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
         int nu = 0;
@@ -1229,7 +1263,7 @@ public:
         // launch and the next layer's are off the path from the last rows to the sum
         WindowRowPtrs rp{};
         for (int r = 0; r < T * K; ++r)
-            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? zero_row() : d_rows_ + (size_t) r * n;
         if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
@@ -1318,6 +1352,7 @@ public:
         }
         if (shared_out) await_ids(st, K);
         else core::window_sync::host_sync(st);
+        skip_light(tl, 1);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
@@ -1519,7 +1554,7 @@ public:
         // launch and the next layer's are off the path from the last rows to the sum
         RowPtrs rp{};
         for (int k = 0; k < K; ++k)
-            rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+            rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? zero_row() : d_rows_ + (size_t) k * g_.n_embd;
         if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
@@ -1569,7 +1604,7 @@ private:
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
-        return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
+        return from == to || (cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess);
     }
     // the card's decode indexer workspace, one for every session (DsModel::decode_iws)
     bool shared_iws(size_t bytes) {

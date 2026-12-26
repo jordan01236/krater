@@ -2,6 +2,7 @@
 //
 // Per layer: Engram (on its layers), hyper-connection mixes and collapse, attention, expansion, the FFN's mixes and
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
+#include "basalt/gpu/stream_fork.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -97,6 +98,11 @@ struct WindowRows {
     }
 };
 
+// A branch's fork and join points. Where forks do not pay (gpu/stream_fork.hpp) the branches' streams are the main one: nothing to
+// mark or wait for.
+static cudaError_t fork_mark(cudaEvent_t ev, cudaStream_t s) { return basalt::gpu::stream_forks_pay() ? cudaEventRecord(ev, s) : cudaSuccess; }
+static cudaError_t fork_wait(cudaStream_t s, cudaEvent_t ev) { return basalt::gpu::stream_forks_pay() ? cudaStreamWaitEvent(s, ev, 0) : cudaSuccess; }
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
@@ -140,17 +146,17 @@ public:
         tail_g_.clear();
         for (cudaEvent_t e : mix_ev_)
             if (e) cudaEventDestroy(e);
-        if (mix_st_) cudaStreamDestroy(mix_st_);
+        if (mix_st_ && mix_st_ != stream_) cudaStreamDestroy(mix_st_);
         for (cudaEvent_t& e : eng_ev_)
             if (e) cudaEventDestroy(e);
         eng_ev_.clear();
         if (eng_go_) cudaEventDestroy(eng_go_);
-        if (eng_st_) cudaStreamDestroy(eng_st_);
+        if (eng_st_ && eng_st_ != stream_) cudaStreamDestroy(eng_st_);
         if (feat_ev_) cudaEventDestroy(feat_ev_);
         if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
         for (cudaEvent_t e : row_ev_)
             if (e) cudaEventDestroy(e);
-        if (row_st_) cudaStreamDestroy(row_st_);
+        if (row_st_ && row_st_ != stream_) cudaStreamDestroy(row_st_);
         if (stream_) cudaStreamDestroy(stream_);
     }
 
@@ -236,10 +242,12 @@ public:
         int least = 0, greatest = 0;
         if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
             cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&mix_st_, cudaStreamNonBlocking, least) != cudaSuccess) {
+            (basalt::gpu::stream_forks_pay() && cudaStreamCreateWithPriority(&mix_st_, cudaStreamNonBlocking, least) != cudaSuccess)) {
             err = "cannot create a CUDA stream";
             return false;
         }
+        const bool forks = basalt::gpu::stream_forks_pay();
+        if (!forks) mix_st_ = eng_st_ = row_st_ = stream_;
         for (cudaEvent_t& e : mix_ev_)
             if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create a CUDA event";
@@ -329,9 +337,9 @@ public:
             eng_ev_.push_back(nullptr);
             ok = ok && cudaEventCreateWithFlags(&eng_ev_.back(), cudaEventDisableTiming) == cudaSuccess;
         }
-        ok = ok && cudaStreamCreateWithFlags(&eng_st_, cudaStreamNonBlocking) == cudaSuccess &&
+        ok = ok && (!forks || cudaStreamCreateWithFlags(&eng_st_, cudaStreamNonBlocking) == cudaSuccess) &&
              cudaEventCreateWithFlags(&eng_go_, cudaEventDisableTiming) == cudaSuccess &&
-             cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
+             (!forks || cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess) &&
              cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {
@@ -1803,7 +1811,7 @@ private:
 
         // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
         // graph launch starts the collapse's branch first)
-        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+        DS_CUDA(fork_mark(mix_ev_[0], stream_));
         if (pre_prev) {
             hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
         } else {
@@ -1811,33 +1819,33 @@ private:
             for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
             rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
         }
-        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        DS_CUDA(fork_wait(mix_st_, mix_ev_[0]));
         hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
                  hc_ws_, coef_a_, mix_st_);
-        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+        DS_CUDA(fork_mark(mix_ev_[1], mix_st_));
         dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
         if (T == 1 ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
                    : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
             return false;
         dump("attn_out", il, pos, attn_out_, n * sizeof(float));
-        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+        DS_CUDA(fork_wait(stream_, mix_ev_[1]));
         hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
         dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
 
         // FFN sublayer (the collapse uses the attention sublayer's pre-mix: single-pass mHC); its mixes are read by the
         // next layer, so they join at the end of the head
-        DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+        DS_CUDA(fork_mark(mix_ev_[2], stream_));
+        DS_CUDA(fork_wait(mix_st_, mix_ev_[2]));
         hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
                  hc_ws_, coef_f, mix_st_);
-        DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+        DS_CUDA(fork_mark(mix_ev_[3], mix_st_));
         hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
         dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
         // the routed experts' rows go out beside the router; the ids follow both
-        DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-        DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        DS_CUDA(fork_mark(row_ev_[0], stream_));
+        DS_CUDA(fork_wait(row_st_, row_ev_[0]));
         ops_->stage_rows(T, normed_, row_st_);
-        DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+        DS_CUDA(fork_mark(row_ev_[1], row_st_));
         router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
@@ -1845,9 +1853,10 @@ private:
         dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
         dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
         dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
-        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+        DS_CUDA(fork_wait(stream_, row_ev_[1]));
+        ops_->stage_weights(T, rw_, st);
         ops_->stage_ids(T, ids_, st);
-        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+        DS_CUDA(fork_wait(stream_, mix_ev_[3]));
         // it needs no routing: it runs while the host finds the routed experts' places
         if (!fused_) return true;
         return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
@@ -2058,17 +2067,17 @@ private:
             }
             const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
             float* coef_f = coef_f_[il & 1];
-            DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+            DS_CUDA(fork_mark(mix_ev_[0], stream_));
             if (pre_prev) {
                 hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
             } else {
                 for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
                 rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
             }
-            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+            DS_CUDA(fork_wait(mix_st_, mix_ev_[0]));
             hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                      coef_a_, mix_st_);
-            DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+            DS_CUDA(fork_mark(mix_ev_[1], mix_st_));
             if (!wpos[card]) {   // the rows' positions on this card, once a window
                 int32_t p[kMaxRows];
                 for (int i = 0; i < v.n; ++i)
@@ -2085,18 +2094,18 @@ private:
                 }
                 if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
             }
-            DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+            DS_CUDA(fork_wait(stream_, mix_ev_[1]));
             hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
-            DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+            DS_CUDA(fork_mark(mix_ev_[2], stream_));
+            DS_CUDA(fork_wait(mix_st_, mix_ev_[2]));
             hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
                      mix_st_);
-            DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+            DS_CUDA(fork_mark(mix_ev_[3], mix_st_));
             hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
-            DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-            DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+            DS_CUDA(fork_mark(row_ev_[0], stream_));
+            DS_CUDA(fork_wait(row_st_, row_ev_[0]));
             ops_->stage_rows(R, normed_, row_st_);
-            DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+            DS_CUDA(fork_mark(row_ev_[1], row_st_));
             if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
                 ra.held = lossy_->held_tabs(il);
                 ra.prior = lossy_->route_prior();
@@ -2105,9 +2114,10 @@ private:
             if (lossy_ && lossy_->route_tail_skip() > 0)
                 kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                          lossy_->route_counts(), st);
-            DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+            DS_CUDA(fork_wait(stream_, row_ev_[1]));
+            ops_->stage_weights(R, rw_, st);
             ops_->stage_ids(R, ids_, st);
-            DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+            DS_CUDA(fork_wait(stream_, mix_ev_[3]));
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
             if (drafter_ && il == feat_last_) {
@@ -2269,7 +2279,7 @@ private:
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il) continue;
                 if (engram_ahead(il)) {
-                    DS_CUDA(cudaStreamWaitEvent(stream_, eng_ev_[k], 0));
+                    DS_CUDA(fork_wait(stream_, eng_ev_[k]));
                     continue;
                 }
                 if (tail_pending) {
@@ -2320,10 +2330,10 @@ private:
                     for (size_t k = 0; k < en.layers.size(); ++k) {
                         if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
                         if (!engram_rows(k)) return fail(err);
-                        DS_CUDA(cudaEventRecord(eng_go_, stream_));
-                        DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
+                        DS_CUDA(fork_mark(eng_go_, stream_));
+                        DS_CUDA(fork_wait(eng_st_, eng_go_));
                         if (!engram_project(k, il + 1, eng_st_)) return fail("layer " + std::to_string(il + 1) + " has no Engram tensors");
-                        DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
+                        DS_CUDA(fork_mark(eng_ev_[k], eng_st_));
                     }
                 }
                 if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)

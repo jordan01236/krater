@@ -3,6 +3,7 @@
 // experts, the latent rotation and the Markov and confidence heads are in dspark_kernels.cu.
 //
 // The stage structure follows llama.cpp's DeepSeek-V4.1 DSpark graph (MIT, Copyright (c) 2023-2026 The ggml authors).
+#include "basalt/gpu/stream_fork.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -220,7 +221,7 @@ struct DsparkDrafter::Impl {
             for (cudaGraphExec_t e : g_head_draw_b[s])
                 if (e) cudaGraphExecDestroy(e);
         }
-        if (br_st) cudaStreamDestroy(br_st);
+        if (br_st && br_st != st) cudaStreamDestroy(br_st);
         if (st) cudaStreamDestroy(st);
     }
 
@@ -532,7 +533,7 @@ struct DsparkDrafter::Impl {
         int least = 0, greatest = 0;
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
         if (cudaStreamCreate(&st) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&br_st, cudaStreamNonBlocking) != cudaSuccess ||
+            (basalt::gpu::stream_forks_pay() && cudaStreamCreateWithFlags(&br_st, cudaStreamNonBlocking) != cudaSuccess) ||
             cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev_body) != cudaSuccess ||
             cudaEventCreate(&ev1) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_br[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -544,6 +545,7 @@ struct DsparkDrafter::Impl {
             err = "dspark: cannot create a stream";
             return false;
         }
+        if (!br_st) br_st = st;
         return true;
     }
 
@@ -589,6 +591,7 @@ struct DsparkDrafter::Impl {
     }
 
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
+        if (from == to) return;   // one chain where forks do not pay (gpu/stream_fork.hpp)
         cudaEventRecord(ev, from);
         cudaStreamWaitEvent(to, ev, 0);
     }

@@ -1221,13 +1221,13 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
+        lk.dropped[i] = e == -1;   // --route-tail-skip, or DeepSeek's light experts on the file (BASALT_KRATER_DISK_SKIP)
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             continue;
         }
         if (e < 0 || e >= n_expert_) {
-            err = s_.name + ": router returned a bad expert id";
+            err = s_.name + ": router returned a bad expert id: " + std::to_string(e) + " (layer " + std::to_string(layer) + ", entry " + std::to_string(i) + " of " + std::to_string(k) + ")";
             return false;
         }
         const size_t idx = (size_t) layer * n_expert_ + e;

@@ -120,6 +120,8 @@ public:
     virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
+    /// The routing weights of the same rows, before stage_ids (only the light experts' rule reads them on the host).
+    virtual void stage_weights(int, const float*, void*) {}
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
