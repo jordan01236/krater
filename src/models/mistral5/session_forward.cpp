@@ -300,6 +300,15 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     moe_finish(w, mw, rows, ring, out);
 }
 
+void Session::moe_ask(Work& w, const MoeWeights& mw, const float* x, int rows) {
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert, ra.n_embd = g_.n_embd, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    STAGE("other");
+    prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+    prompt_->ask(mw.layer, w.lat, w.ids, rows, stream_);
+    STAGE("route");
+}
+
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
@@ -463,6 +472,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             continue;
         }
         bool small_done = false;   // the mixer's BF16 product went with the router's
+        bool behind = false;       // a prompt's experts run behind the mixer and the shared expert
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             tap();
@@ -504,9 +514,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
             } else {
                 look("router input", w.xr, (int64_t) rows * E);
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
-                look("experts", w.routed, (int64_t) rows * E);
-                STAGE("merge");
+                behind = only_block < 0 && prompt_->behind();
+                if (behind) moe_ask(w, b.moe, w.xr, rows);   // the experts' products wait for the mixer and the shared expert
+                else {
+                    moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                    look("experts", w.routed, (int64_t) rows * E);
+                    STAGE("merge");
+                }
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
@@ -522,6 +536,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (!fork) STAGE("shared");
         look("shared expert", w.upd, (int64_t) rows * E);
+        if (behind) {
+            prompt_->experts(b.moe.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            STAGE("experts");
+            moe_finish(w, b.moe, rows, true, w.routed);
+            look("experts", w.routed, (int64_t) rows * E);
+            STAGE("merge");
+        }
         if (fork) {
             STAGE("F shared expert");
             if (basalt::gpu::stream_forks_pay()) {

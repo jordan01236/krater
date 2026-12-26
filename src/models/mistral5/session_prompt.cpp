@@ -185,10 +185,12 @@ model::Result Session::prepare() {
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom. Krater:
+// a split chunk (prompt_mix.cpp) copies few of them, and beats windows from some 60 rows on.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    static const int kCopiedFrom = [] { const char* e = std::getenv("BASALT_KRATER_CHUNK_FROM"); return e ? std::atoi(e) : 0; }();
+    if (!m_.experts()->off_card()) return 2 * kRows;
+    return kCopiedFrom > 0 ? std::max(2 * kRows, kCopiedFrom) : prompt_->may_split() ? 64 : 320;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

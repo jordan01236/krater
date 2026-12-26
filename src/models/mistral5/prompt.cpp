@@ -296,6 +296,7 @@ void PromptPath::free_all() {
     staging_.clear();
     stage_n_ = 0;
     mix_ids_ = nullptr;
+    mix_upd_ = mix_lat_ = work_upd_ = work_lat_ = nullptr;
     *w_ = Work{};
     eb_ = ExpertBufs{};
     pass_streams_.clear();
@@ -388,7 +389,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // Krater: the room the buffers really take. They share space (alloc_all lays them out so); asking for the disjoint budget
     // of the tier's plan made the chunks smaller than the card can hold, and every pass copies the experts in again.
-    uint64_t own = work_bytes(rows_) - savings() + kMargin;
+    uint64_t own = work_bytes(rows_) - savings() + mix_bytes(g, rows_) + kMargin;
     int most = most_off();
     const bool fixed = most > 0 && !tier->partial_lend();   // fixed homes: nothing to lend, so the plan fits the free room
     wide_ = false;
@@ -434,7 +435,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return fallback();
         }
         fit_ = rows_;
-        own = work_bytes(rows_) - savings() + kMargin;
+        own = work_bytes(rows_) - savings() + mix_bytes(g, rows_) + kMargin;
     }
     if (!fixed && most > 0 && tier->peers().empty()) {   // a small card: a layer's copied experts in kParts parts, one layer of staging and not two
         size_t free_b = 0, total_b = 0;
@@ -470,7 +471,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) - savings() + kMargin;
+            own = work_bytes(rows_) - savings() + mix_bytes(g, rows_) + kMargin;
             round = -1;
             continue;
         }
@@ -742,6 +743,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 
 void PromptPath::start(cudaStream_t st, int rows) {
     mix_on_ = mix_open(rows, st);
+    if (!mix_on_ && mix_upd_) w_->upd = work_upd_, w_->lat = work_lat_;
     if (mix_on_) {
         first_pending_ = false;
         return;

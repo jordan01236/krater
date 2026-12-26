@@ -121,6 +121,13 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Krater: a split pass (Mix) whose experts may run behind the block's mixer and shared expert: ask() sends the choices and
+    /// latent rows to the host and returns, experts() is called once those two are launched. The CPU and the bus work
+    /// while the card computes them. False: experts() right after route() as ever.
+    /// Krater: short reads can be shared out between the card and the CPU here (Mix).
+    bool may_split() const;
+    bool behind() const { return mix_on_ && mix_upd_ != nullptr; }
+    void ask(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -132,6 +139,10 @@ private:
     struct Mix;
     std::unique_ptr<Mix> mix_;
     int32_t* mix_ids_ = nullptr;                // device ids of a mixed pass, of the open buffers
+    float *mix_upd_ = nullptr, *mix_lat_ = nullptr;      // its own update and latent rows, where the experts run behind the mixer
+    float *work_upd_ = nullptr, *work_lat_ = nullptr;    // the work's
+    int asked_ = -1;                            // the layer whose choices ask() sent
+    static uint64_t mix_bytes(const Geometry& g, int rows);
     bool mix_on_ = false, mix_wrote_ = false;   // this pass; the expert tables hold a mixed pass's places
     bool mix_open(int rows, cudaStream_t st);
     void mix_ahead(int l, int rows);

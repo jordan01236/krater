@@ -259,6 +259,7 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1, bool kw_done = false);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
+    void moe_ask(Work& w, const MoeWeights& mw, const float* x, int rows);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, const basalt::kernels::Bf16Job* beside = nullptr);

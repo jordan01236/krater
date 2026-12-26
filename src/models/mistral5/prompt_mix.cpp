@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <stdexcept>
 #include <thread>
 
@@ -29,22 +31,24 @@ namespace cpu = kernels::cpu;
 namespace mx = prefill::mxfp8;
 
 namespace {
+constexpr int kRoundSlots = 64;   // the staging slots of a layer the copies ahead leave to those chosen by its rows (two rounds' worth)
 constexpr int kMixPairs = 8192;   // the pairs the CPU takes of a layer at most (24 MiB of rows)
 
-/// Microseconds, measured on a Ryzen 9800X3D with DDR5-6400 beside PCIe 4.0 x16: an expert read by the CPU, a row through it, another group of
-/// eight rows; an expert copied in; the card's work between two layers' experts, for any chunk and for each of its rows.
+/// Microseconds, measured on a Ryzen 9800X3D with DDR5-6400: an expert read by the CPU, a row through it, another group of
+/// eight rows; an expert copied in (0: timed once, 128 on PCIe 4.0 x16, 240 on x8); the time the next layer's copies ahead may take, for
+/// any chunk and for each of its rows.
 /// BASALT_KRATER_SPLIT_COSTS=a,b,c,d,e,f,rows sets others, a single 0 turns the split off.
 struct Cost {
-    double expert = 35, row = 5.5, group = 10, copy = 128, between = 1000, between_row = 6;
-    int rows = 4096;   // the widest pass that is split
+    double expert = 35, row = 5.5, group = 10, copy = 0, between = 0, between_row = 5;
+    int rows = 16384;   // the widest pass that is split
     bool on = true;
     Cost() {
         if (const char* e = std::getenv("BASALT_KRATER_SPLIT_COSTS"))
             on = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%d", &expert, &row, &group, &copy, &between, &between_row, &rows) > 1;
     }
 };
-const Cost& cost() {
-    static const Cost c;
+Cost& cost() {
+    static Cost c;
     return c;
 }
 
@@ -64,6 +68,7 @@ struct PromptPath::Mix {
     cudaEvent_t ready = nullptr;
     uint8_t* acts = nullptr;            // [rows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
+    std::vector<int> round_e;           // the runs of experts of a layer's rounds
     std::vector<int32_t> count, order, job_of, act_of;
     std::vector<uint8_t> where;         // [n_expert] 0 the card, 1 the CPU, 2 copied in, 3 copied ahead
     std::vector<float> often;           // [n_moe * n_expert] the share of a prompt's rows that chose the expert, lately
@@ -71,8 +76,6 @@ struct PromptPath::Mix {
     int ahead_l = -1;
     int64_t n_ahead = 0, n_hit = 0, n_late = 0;
     cudaEvent_t came[2] = {};
-    cudaEvent_t probe[2] = {};          // BASALT_KRATER_TIME=3: after the card's own experts, after the copied ones
-    double at_cpu = 0, at_in = 0, at_own = 0, at_all = 0;
     double t_wait = 0, t_plan = 0, t_issue = 0, t_cpu = 0;
     int64_t n_cpu = 0, n_pairs = 0, n_copied = 0, n_layers = 0;
 
@@ -116,12 +119,18 @@ PromptPath::~PromptPath() {
     if (bounce_.host) cudaFreeHost(bounce_.host);
 }
 
+bool PromptPath::may_split() const {
+    core::ExpertTier* tier = m_.tier();
+    // an elastic tier too: begin() settled it and wrote its tables, and nothing moves in it until end()
+    static const bool elastic = [] { const char* e = std::getenv("BASALT_KRATER_SPLIT_ELASTIC"); return !e || e[0] != '0'; }();
+    return cost().on && tier && tier->peers().empty() && tier->pool() && (elastic || !tier->partial_lend());
+}
+
 // Whether the pass of `rows` rows about to start is split; its buffers opened.
 bool PromptPath::mix_open(int rows, cudaStream_t st) {
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
-    if (!cost().on || wide_ || rows > cost().rows || staging_.empty() || pass_cap() != 1 || ring_n_ < kParts || !tier || !tier->peers().empty() ||
-        !tier->pool() || tier->partial_lend())
+    if (!may_split() || wide_ || rows > cost().rows || staging_.empty() || pass_cap() != 1 || ring_n_ < kParts)
         return false;
     const auto refuse = [&] {
         cudaGetLastError();
@@ -152,6 +161,15 @@ bool PromptPath::mix_open(int rows, cudaStream_t st) {
         }
     }
     x.d_ids = mix_ids_;
+    static const bool behind_on = [] { const char* e = std::getenv("BASALT_KRATER_BEHIND"); return !e || e[0] != '0'; }();
+    if (behind_on && !mix_upd_) {
+        bool ok = true;
+        float* u = (float*) bufs_.take((size_t) R * (g.n_embd + g.n_latent) * 4, ok);
+        if (ok) mix_upd_ = u, mix_lat_ = u + (size_t) R * g.n_embd, work_upd_ = w_->upd, work_lat_ = w_->lat;
+        else cudaGetLastError();
+    }
+    if (mix_upd_) w_->upd = mix_upd_, w_->lat = mix_lat_;
+    asked_ = -1;
     x.t_wait = x.t_plan = x.t_issue = x.t_cpu = 0, x.n_cpu = x.n_pairs = x.n_copied = x.n_layers = x.n_ahead = x.n_hit = x.n_late = 0;
     x.often.resize((size_t) g.n_moe * g.n_expert, 0.f);
     if (seen_rows_ > 0) {   // the last whole pass's choices
@@ -162,6 +180,20 @@ bool PromptPath::mix_open(int rows, cudaStream_t st) {
                 mix_learn(l, e, b[e + 1] - b[e], seen_rows_);
             }
         seen_rows_ = 0;
+    }
+    if (cost().copy <= 0) {   // the bus of this machine, in steps of 20 us so that every start splits alike
+        const int n = std::min(16, stage_n_);
+        double best = 1e9;
+        for (int t = 0; t < 3; ++t) {
+            cudaStreamSynchronize(copy_);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < n; ++i)
+                cudaMemcpyAsync(stage_at(0, i), tier->host_blob(0, i), m_.pack().experts[0].blob_bytes, cudaMemcpyHostToDevice, copy_);
+            cudaStreamSynchronize(copy_);
+            best = std::min(best, ms_since(t0) * 1000 / n);
+        }
+        cost().copy = std::max(20.0, std::round(best / 20) * 20);
+        basalt::log::info("basalt mistral5", "short prompts: an expert takes %.0f us over the bus", cost().copy);
     }
     x.ahead_l = -1;
     cudaEventRecord(done_[0], st);   // the pass before has finished reading the staging
@@ -185,7 +217,8 @@ void PromptPath::mix_ahead(int l, int rows) {
     const Geometry& g = m_.geo();
     if (l >= g.n_moe) return;
     const Cost& c = cost();
-    const int most = std::min((int) ((c.between + c.between_row * rows) / c.copy), ring_n_ * stage_n_ / 2);
+    const int half = ring_n_ * stage_n_ / 2;
+    const int most = std::min((int) ((c.between + c.between_row * rows) / c.copy), half - std::min(kRoundSlots, half / 2));
     const float* f = x.often.data() + (size_t) l * g.n_expert;
     core::ExpertTier* tier = m_.tier();
     for (int e = 0; e < g.n_expert; ++e)
@@ -199,6 +232,21 @@ void PromptPath::mix_ahead(int l, int rows) {
     cudaStreamQuery(copy_);
 }
 
+uint64_t PromptPath::mix_bytes(const Geometry& g, int rows) {
+    if (!cost().on || rows > cost().rows) return 0;
+    return (uint64_t) rows * ((uint64_t) (g.n_embd + g.n_latent) * 4 + 2 * (uint64_t) g.n_used * 4) + 4096;
+}
+
+void PromptPath::ask(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    Mix& x = *mix_;
+    carry(x.ids, ids, (size_t) rows * g.n_used * 4, st);
+    carry(x.lat, lat, (size_t) rows * g.n_latent * 4, st);
+    cudaEventRecord(x.ready, st);
+    cudaStreamQuery(st);
+    asked_ = l;
+}
+
 void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, k = g.n_used;
@@ -207,9 +255,8 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     core::ExpertTier* tier = m_.tier();
     auto t0 = std::chrono::steady_clock::now();
     const auto lap = [&](double& to) { to += ms_since(t0), t0 = std::chrono::steady_clock::now(); };
-    carry(x.ids, ids, (size_t) P * 4, st);
-    carry(x.lat, lat, (size_t) rows * LT * 4, st);
-    cudaEventRecord(x.ready, st);
+    if (asked_ != l) ask(l, lat, ids, rows, st);
+    asked_ = -1;
     mx::quantize_tokens(lat, rows, LT, LT, act_, st);
     cudaStreamQuery(st);
     if (cudaEventSynchronize(x.ready) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the experts' choices did not arrive");
@@ -249,16 +296,18 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     std::stable_sort(x.order.begin(), x.order.end(), [&](int a, int b) { return x.count[(size_t) a] < x.count[(size_t) b]; });
     const Cost& c = cost();
     const int off = (int) x.order.size(), slots = half - n_ahead;
+    static const double share = [] { const char* e = std::getenv("BASALT_KRATER_AHEAD_SHARE"); return e ? std::atof(e) : 0.5; }();
+    const double also = share * c.copy * n_ahead;   // the bus has the next layer's copies ahead to bring too, about as many as this layer's
     double cpu_us = 0;
     int n_cpu = 0, n_rows = 0;
     while (n_cpu < off) {   // one more to the CPU while that ends the later of the two sides sooner
         const int n = x.count[(size_t) x.order[(size_t) n_cpu]];
         const double more = c.expert + c.row * n + c.group * ((n - 1) / cpu::MAXT);
-        if (n_rows + n > kMixPairs || (off - n_cpu <= slots && cpu_us + more > (off - n_cpu) * c.copy)) break;
+        if (n_rows + n > kMixPairs || cpu_us + more > (off - n_cpu) * c.copy + also) break;
         cpu_us += more, n_rows += n;
         x.where[(size_t) x.order[(size_t) n_cpu++]] = 1;
     }
-    if (off - n_cpu > slots) throw std::runtime_error("mistral5 prompt: more experts to copy in than staging");
+    if (off > n_cpu && slots < 2) throw std::runtime_error("mistral5 prompt: no staging for the experts to copy in");
 
     // the pairs of each side, the CPU's jobs
     const size_t each = ((size_t) x.rows * k + 3) / 4 * 4;
@@ -286,23 +335,30 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     }
     lap(x.t_plan);
 
-    // the copies in
+    // the copies in: all at once where they fit, else in rounds through the two halves of the slots left, each round's copies
+    // behind the products of the round before the last. A round is a run of experts, so one sort serves them all.
     const int n_in = off - n_cpu;
+    const bool rounds = n_in > slots;
+    const int per = rounds ? slots / 2 : std::max(1, n_in);
+    x.round_e.assign(1, 0);
     int done = 0;
     for (int e = 0; e < NE && done < n_in; ++e) {
         if (x.where[(size_t) e] != 2) continue;
-        uint8_t* to = stage_at(0, first + n_ahead + done);
-        cudaMemcpyAsync(to, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes, cudaMemcpyHostToDevice, copy_);
+        if (done > 0 && done % per == 0) x.round_e.push_back(e);
+        uint8_t* to = stage_at(0, first + n_ahead + (rounds ? done % (2 * per) : done));
         up[e] = (unsigned long long) to, dn[e] = (unsigned long long) (to + L.down_off);
         ++done;
     }
-    cudaEventRecord(copied_[0], copy_);
-    cudaStreamQuery(copy_);
-    static const bool early = std::getenv("BASALT_KRATER_EARLY") != nullptr;   // measuring
-    if (early) mix_ahead(l + 1, rows);
+    x.round_e.push_back(NE);
+    const int n_rounds = (int) x.round_e.size() - 1;
+    const auto copy_round = [&](int q) {
+        for (int e = x.round_e[(size_t) q]; e < x.round_e[(size_t) q + 1]; ++e)
+            if (x.where[(size_t) e] == 2)
+                cudaMemcpyAsync((void*) up[e], tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes, cudaMemcpyHostToDevice, copy_);
+        cudaEventRecord(copied_[q & 1], copy_);
+        cudaStreamQuery(copy_);
+    };
     mix_wrote_ = true;
-    static const bool look = std::getenv("BASALT_KRATER_TIME") != nullptr && std::getenv("BASALT_KRATER_TIME")[0] == '3';
-    if (look && !x.probe[0]) cudaEventCreate(&x.probe[0]), cudaEventCreate(&x.probe[1]);
     carry((void*) (up_ptrs_ + base), up, (size_t) NE * 8, st);
     carry((void*) (dn_ptrs_ + base), dn, (size_t) NE * 8, st);
     carry(x.d_ids, own, (size_t) P * 4, st);
@@ -310,58 +366,70 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
     const auto* d_dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + base);
     expert_sort(g, eb_, x.d_ids, rows, st);
     expert_range(g, eb_, d_up, d_dn, act_, rows, P, out, 0, NE, st);
-    if (look) cudaEventRecord(x.probe[0], st);
     cudaStreamQuery(st);
     lap(x.t_issue);
-    const auto t1 = t0;
-    double at[4] = {};
-    std::thread eye;   // measuring: when each side is done, from the launches on
-    if (look)
-        eye = std::thread([&, at = at, last = copied_[0]] {
-            for (int left = 2; left > 0;) {
-                const cudaEvent_t e[2] = {last, x.probe[0]};
-                for (int i = 0; i < 2; ++i)
-                    if (at[i] == 0 && cudaEventQuery(e[i]) == cudaSuccess) at[i] = ms_since(t1) + 1e-6, --left;
-            }
-        });
 
+    // Handing a copy to the card costs its thread up to 60 us, so one of their own does it while the pool computes. It launches the
+    // copied experts' products too, each round behind its copies, and then the next layer's copies ahead. The stream is its own till it is joined.
+    std::exception_ptr fault;
+    std::thread bus([&] {
+        try {
+            cudaSetDevice(m_.device());
+            // Windows: the driver takes a wait together with the launches before it, and copies count as landed only once those behind them are through
+#ifdef _WIN32
+            const bool host_waits = true;
+#else
+            const bool host_waits = false;
+#endif
+            const auto await = [&](cudaEvent_t e) {
+                if ((host_waits ? cudaEventSynchronize(e) : cudaStreamWaitEvent(st, e, 0)) != cudaSuccess)
+                    throw std::runtime_error("mistral5 prompt: the experts' copies did not arrive");
+            };
+            if (n_in)
+                for (int q = 0; q < std::min(2, n_rounds); ++q) copy_round(q);
+            const cudaEvent_t came = x.came[l & 1];
+            const bool early = !host_waits && n_rounds <= 2;
+            if (early) mix_ahead(l + 1, rows);
+            if (n_in || (n_ahead && !landed)) {
+                int32_t* d_in = x.d_ids + (P + 3) / 4 * 4;
+                carry(d_in, in, (size_t) P * 4, st);
+                expert_sort(g, eb_, d_in, rows, st);
+                if (n_ahead && !landed) await(came);
+                for (int q = 0; q < n_rounds; ++q) {
+                    if (n_in) await(copied_[q & 1]);
+                    expert_range(g, eb_, d_up, d_dn, act_, rows, P, out, x.round_e[(size_t) q], x.round_e[(size_t) q + 1], st);
+                    if (q + 2 >= n_rounds) continue;
+                    cudaEventRecord(done_[q & 1], st);
+                    cudaStreamQuery(st);
+                    cudaStreamWaitEvent(copy_, done_[q & 1], 0);
+                    copy_round(q + 2);
+                }
+                cudaStreamQuery(st);
+            }
+            if (!early) mix_ahead(l + 1, rows);
+        } catch (...) {
+            fault = std::current_exception();
+        }
+    });
+    struct Join {
+        std::thread& t;
+        ~Join() { if (t.joinable()) t.join(); }
+    } join{bus};
     if (!x.jobs.empty()) {
         const cpu::NativeFmt& f = tier->fmt(l);
         for (int r = 0; r < rows; ++r)
             if (x.act_of[(size_t) r] >= 0) cpu::native_quant_act(f, x.lat + (size_t) r * LT, x.acts + (size_t) x.act_of[(size_t) r] * cpu::kNativeActBytes);
         tier->pool()->run_split_multi_native(f, x.jobs.data(), (int) x.jobs.size());
     }
-    if (look) at[2] = ms_since(t1);
-    // The copied experts' product is launched once they are here, not behind a wait on the card: on Windows the driver takes a wait
-    // together with the launches before it, and the card's own experts would start only when the copies have landed.
-    if (n_in || (n_ahead && !landed)) {
-        int32_t* d_in = x.d_ids + (P + 3) / 4 * 4;
-        carry(d_in, in, (size_t) P * 4, st);
-        expert_sort(g, eb_, d_in, rows, st);
-        if (cudaEventSynchronize(copied_[0]) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the experts' copies did not arrive");
-        expert_range(g, eb_, d_up, d_dn, act_, rows, P, out, 0, NE, st);
-    }
+    bus.join();
+    if (fault) std::rethrow_exception(fault);
     if (!x.jobs.empty()) {
         scatter_rows(x.out, x.to, n_out, LT, out, st);
         cudaStreamQuery(st);
     }
-    // Only now: the copies above count as landed once the ones queued behind them are through as well (seen on Windows).
-    if (!early) mix_ahead(l + 1, rows);
     lap(x.t_cpu);
-    if (look) {
-        cudaEventRecord(x.probe[1], st);
-        eye.join();
-        cudaEventSynchronize(x.probe[1]);
-        x.at_in += at[0], x.at_own += at[1], x.at_cpu += at[2], x.at_all += ms_since(t1);
-        if (l + 1 == g.n_moe) {
-            const double n = g.n_moe;
-            basalt::log::info("basalt mistral5", "LOOK per layer since issue: CPU done %.1f ms, copies in %.1f, own experts %.1f, all %.1f",
-                              x.at_cpu / n, x.at_in / n, x.at_own / n, x.at_all / n);
-            x.at_cpu = x.at_in = x.at_own = x.at_all = 0;
-        }
-    }
     x.n_cpu += n_cpu, x.n_pairs += n_out, x.n_copied += n_in;
-    static const bool say = std::getenv("BASALT_KRATER_TIME") != nullptr;
+    static const bool say = std::getenv("BASALT_KRATER_TIME") != nullptr || std::getenv("BASALT_KRATER_SPLIT_LOG") != nullptr;
     if (++x.n_layers == g.n_moe && say)
         basalt::log::info("basalt mistral5", "SPLIT %d rows: wait %.0f ms, plan %.0f, issue %.0f, CPU %.0f; per layer %.0f experts (%.0f pairs) "
                           "on the CPU, %.0f copied, %.0f ahead (%.0f used, too late in %d layers)", rows, x.t_wait, x.t_plan, x.t_issue, x.t_cpu, (double) x.n_cpu / g.n_moe,
