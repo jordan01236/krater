@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -56,6 +57,34 @@ static_assert(kAttnMaxRows == kMaxRows, "the projections take a batch window's r
 constexpr int32_t kIdPending = INT32_MIN;
 
 // Joins a started CPU share on every way out of a layer's experts.
+// BASALT_KRATER_TIME: where the host's time goes in a decode window's layers, a line every 200 windows.
+struct LayerClock {
+    static constexpr const char* names[] = {"between windows (head, drafter)", "launching the layer's head", "waiting for its ids", "tier lookup, CPU start",
+                                            "launching the card's experts", "waiting for the CPU's experts", "waiting for the file"};
+    bool on = std::getenv("BASALT_KRATER_TIME") != nullptr;
+    double ms[7] = {};
+    int64_t layers = 0, windows = 0, rows = 0;
+    std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+    void mark(int part) {
+        if (!on) return;
+        const auto t = std::chrono::steady_clock::now();
+        ms[part] += std::chrono::duration<double, std::milli>(t - at).count();
+        at = t;
+    }
+    void enter(int layer, int T) {
+        if (!on) return;
+        if (layer == 0) rows += T;
+        if (layer == 0 && ++windows % 200 == 0) {
+            for (int i = 0; i < 7; ++i)
+                basalt::log::info("basalt deepseek41", "TIME %-34s %7.2f ms a window", names[i], ms[i] / 200), ms[i] = 0;
+            basalt::log::info("basalt deepseek41", "TIME rows a window %.2f", (double) rows / 200);
+            rows = 0;
+        }
+        mark(layer == 0 ? 0 : 1);
+    }
+    static LayerClock& get() { static LayerClock c; return c; }
+};
+
 struct CpuJoin {
     core::ExpertTier* tier = nullptr;
     ~CpuJoin() { now(); }
@@ -1018,6 +1047,8 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
+        LayerClock& clk = LayerClock::get();
+        clk.enter(tl, T);
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         if (per_expert && peer) {
@@ -1034,6 +1065,7 @@ public:
             armed.peer = peer;
         }
         await_ids(st, T * K);
+        clk.mark(2);
         skip_light(tl, T);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
@@ -1084,6 +1116,7 @@ public:
             tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
             join.tier = tier_.get();
         }
+        clk.mark(3);
 
         // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
         const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
@@ -1272,13 +1305,16 @@ public:
         }
         weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
         // the CPU's share ran while the GPU works; its rows land in their rows
+        clk.mark(4);
         if (cpu) join.now();
+        clk.mark(5);
         if (reading) {
             if (!tier_->await_reads(err)) return false;
             tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
         }
+        clk.mark(6);
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
@@ -1335,6 +1371,8 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
+        LayerClock& clk = LayerClock::get();
+        clk.enter(tl, 1);
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         if (per_expert && peer) {
@@ -1352,6 +1390,7 @@ public:
         }
         if (shared_out) await_ids(st, K);
         else core::window_sync::host_sync(st);
+        clk.mark(2);
         skip_light(tl, 1);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
@@ -1377,6 +1416,7 @@ public:
             tier_->start_cpu(tl, h_x_, lk, h_rows_);
             join.tier = tier_.get();
         }
+        clk.mark(3);
 
         // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
         // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
@@ -1563,13 +1603,16 @@ public:
         }
         weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
         // the CPU's share ran while the GPU works; its rows land in the router index's row
+        clk.mark(4);
         if (cpu) join.now();
+        clk.mark(5);
         if (reading) {
             if (!tier_->await_reads(err)) return false;
             tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
         }
+        clk.mark(6);
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
