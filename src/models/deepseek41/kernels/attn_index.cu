@@ -1559,7 +1559,76 @@ constexpr int kGemmM = 64, kGemmN = 64, kGemmK = 32, kGemmLd = kGemmK + 8, kGemm
 // (24 bits) so the product keeps fp32 accuracy; the weights are exact bf16.
 __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
                                                         int T, int in, int out, float* __restrict__ y) {
-#if defined(__HIPCC__)
+#if defined(BASALT_HIP_KR)
+    // The matrix units' own layout: a warp makes 16 tokens' rows of the block's 64 outputs; a lane brings its part of one
+    // token's row (split into the three bf16 parts) straight from memory, the block's weight rows go through shared memory.
+    using namespace basalt::gpu;
+    constexpr int kStep = 64;   // values of k a round
+    __shared__ __align__(16) uint32_t ws[kGemmN * kStep / 2];
+    using F8 = float __attribute__((ext_vector_type(8)));
+    const int tid = threadIdx.x, warp = tid >> 5, l16 = tid & 15, lh = (tid >> 4) & 1;
+    const int m0 = blockIdx.y * kGemmM, n0 = blockIdx.x * kGemmN;
+    const int m = m0 + warp * 16 + l16;
+    const bool rows_mine = m0 + warp * 16 < T, row_ok = m < T;
+    F8 acc[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) acc[u] = F8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < in; k0 += kStep) {
+        const int kn = min(kStep, in - k0);
+        __syncthreads();
+#pragma unroll
+        for (int idx = tid; idx < kGemmN * kStep / 8; idx += 128) {   // 16 bytes each
+            const int row = idx >> 3, c = (idx & 7) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (n0 + row < out && c < kn) v = *reinterpret_cast<const uint4*>(w + (size_t) (n0 + row) * in + k0 + c);
+            *reinterpret_cast<uint4*>(ws + row * (kStep / 2) + c / 2) = v;
+        }
+        __syncthreads();
+        if (!rows_mine) continue;
+#pragma unroll 1
+        for (int kk = 0; kk < kn; kk += 16) {
+            kr_bf16 xh, xm, xl;
+#pragma unroll
+            for (int i = 0; i < kKrVals; i += 4) {
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (row_ok) v = *reinterpret_cast<const float4*>(x + (size_t) m * in + k0 + kk + kr_from(lh) + i);
+                const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    // the parts are cut toward zero: exact remainders, 8 bits each
+                    const uint32_t h = __float_as_uint(f[q]) & 0xffff0000u;
+                    const float r1 = f[q] - __uint_as_float(h);
+                    const uint32_t mi = __float_as_uint(r1) & 0xffff0000u;
+                    const uint32_t lo = __float_as_uint(r1 - __uint_as_float(mi));
+                    xh[i + q] = __builtin_bit_cast(__bf16, (uint16_t) (h >> 16));
+                    xm[i + q] = __builtin_bit_cast(__bf16, (uint16_t) (mi >> 16));
+                    xl[i + q] = __builtin_bit_cast(__bf16, (uint16_t) (lo >> 16));
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const kr_bf16 wv = *reinterpret_cast<const kr_bf16*>(
+                    reinterpret_cast<const uint16_t*>(ws) + (16 * u + l16) * kStep + kk + kr_from(lh));
+                F8 part = {0, 0, 0, 0, 0, 0, 0, 0};
+                part = kr_mul_bf16(xl, wv, part);
+                part = kr_mul_bf16(xm, wv, part);
+                part = kr_mul_bf16(xh, wv, part);
+                acc[u] += part;
+            }
+        }
+    }
+    if (!rows_mine) return;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int n = n0 + 16 * u + l16;
+        if (n >= out) continue;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int r = m0 + warp * 16 + kr_row(lh, e);
+            if (r < T) y[(size_t) r * out + n] = acc[u][e];
+        }
+    }
+#elif defined(__HIPCC__)
     const int tid = threadIdx.x;
     const int m0 = blockIdx.y * kGemmM, n0 = blockIdx.x * kGemmN;
     for (int idx = tid; idx < kGemmM * kGemmN; idx += 128) {

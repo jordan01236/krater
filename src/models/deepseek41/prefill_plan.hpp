@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -25,13 +26,33 @@ constexpr int kRing = 5;                           // layers of file experts rea
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
+#if defined(BASALT_BACKEND_HIP)
+constexpr int kAheadSlots = 4;                     // ... on AMD cards, where the drive sets the pace: the memory buys twice the chunk on 16 GB
+#else
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
+#endif
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+
+/// kAheadPairs, or BASALT_KRATER_AHEAD_PAIRS. AMD cards take 16000: with most experts in the file alone a prompt of 2000
+/// tokens gains from it too, the drive reads on through the attention and across the layers (RX 9070 XT, 3785 tokens: 207
+/// to 260 tokens/s).
+inline int64_t ahead_pairs() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("BASALT_KRATER_AHEAD_PAIRS");
+        const long long n = e ? std::atoll(e) : 0;
+#if defined(BASALT_BACKEND_HIP)
+        return n > 0 ? (int64_t) n : (int64_t) 16000;
+#else
+        return n > 0 ? (int64_t) n : kAheadPairs;
+#endif
+    }();
+    return v;
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -95,7 +116,7 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
-    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= ahead_pairs() ? ahead_bytes(d) : 0);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

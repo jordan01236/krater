@@ -73,7 +73,7 @@ int main() {
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + ahead_bytes(d));
     // a chunk that fits only without its staged groups does not fit
-    const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
+    const int64_t pairs_chunk = (ahead_pairs() + d.n_used - 1) / d.n_used;
     CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short

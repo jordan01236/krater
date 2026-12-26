@@ -1330,6 +1330,9 @@ private:
             err = "deepseek41: " + fit.error;
             return false;
         }
+        basalt::log::info("basalt deepseek41", "prompt workspaces: %llu MiB free, chunks of %d tokens take %llu MiB, of %d %llu MiB\n",
+                          (unsigned long long) (free_b >> 20), fit.chunk, (unsigned long long) ((prefillp::chunk_bytes(d, fit.chunk, plan_t) + margin) >> 20),
+                          2 * fit.chunk, (unsigned long long) ((prefillp::chunk_bytes(d, 2 * fit.chunk, plan_t) + margin) >> 20));
         for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
             std::string e;
             LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};

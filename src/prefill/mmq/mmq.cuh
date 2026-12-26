@@ -9,6 +9,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include "basalt/log.hpp"
 
 #define MMQ_ITER_K             256
@@ -151,7 +152,7 @@ struct ggml_cuda_mmq_config {
             ggml_type type, int nthreads, int occupancy, int I, int J, ggml_cuda_mmq_sram_layout sram_layout, int K_vram, bool stream_k, bool fallback) :
         type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback) {}
 
-    constexpr __device__ int rows_per_warp() const {
+    constexpr __host__ __device__ int rows_per_warp() const {
         return J >= 48 && J % 16 == 0 ? 32 : 16;
     }
 };
@@ -201,6 +202,18 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 
 #include "mmq_load_tiles.cuh"
 #include "mmq_vec_dot.cuh"
+
+// Whether tiles J columns wide have the native product on this card (RDNA3 and RDNA4: whole 16-column steps).  There
+// the others are not used: they emulate CUDA's 8-column tiles with lane shuffles.
+template <ggml_type type, int J, bool fallback>
+static constexpr __host__ __device__ bool ggml_cuda_mmq_wmma_tile() {
+#if defined(BASALT_MMQ_HIP_WMMA)
+    constexpr int rows = (J >= 48 && J % 16 == 0) ? 32 : 16;   // rows_per_warp
+    return J % rows == 0;
+#else
+    return false;
+#endif
+}
 
 #if defined(BASALT_MMQ_HIP_WMMA)
 template<ggml_type type, int J, bool fallback>
@@ -290,6 +303,39 @@ struct ggml_cuda_mmq_util_funcs {
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
+#if defined(BASALT_MMQ_HIP_WMMA)
+    if constexpr (ggml_cuda_mmq_wmma_tile<type, J, fallback>()) {
+        switch (type) {
+#define WMMA_CASE(type_, load_, dot_, ...)                                                                             \
+        case type_:                                                                                                    \
+            return ggml_cuda_mmq_util_funcs(ggml_cuda_mmq_load_tiles_##load_<type, J, fallback>,                       \
+                                            ggml_cuda_mmq_vec_dot_##dot_##_wmma<type, J, fallback __VA_OPT__(,) __VA_ARGS__>, \
+                                            ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+        WMMA_CASE(GGML_TYPE_Q2_0, q2_0, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_Q8_0, q8_0, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_Q5_0, q5_0, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_Q5_1, q5_1, q8_1_q8_1)
+        WMMA_CASE(GGML_TYPE_Q2_K, q2_K, q2_K_q8_1)
+        WMMA_CASE(GGML_TYPE_Q3_K, q3_K, q8_0_16_q8_1)
+        WMMA_CASE(GGML_TYPE_Q4_K, q4_K, q8_1_q8_1)
+        WMMA_CASE(GGML_TYPE_Q5_K, q5_K, q8_1_q8_1)
+        WMMA_CASE(GGML_TYPE_Q6_K, q6_K, q8_0_16_q8_1)
+        WMMA_CASE(GGML_TYPE_IQ1_S, iq1_s, q8_1_q8_1)
+        WMMA_CASE(GGML_TYPE_IQ1_M, iq1_m, q8_0_16_q8_1)
+        WMMA_CASE(GGML_TYPE_IQ2_XXS, iq2_xxs, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_IQ2_XS, iq2_xs, q8_0_16_q8_1)
+        WMMA_CASE(GGML_TYPE_IQ2_S, iq2_s, q8_0_16_q8_1)
+        WMMA_CASE(GGML_TYPE_IQ3_XXS, iq3_xxs, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_IQ3_S, iq3_s, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_IQ4_XS, iq4_xs, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_IQ4_NL, iq4_nl, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_MXFP4, mxfp4, q8_0_q8_1, MMQ_Q8_1_DS_LAYOUT_D4)
+        WMMA_CASE(GGML_TYPE_NVFP4, nvfp4, q8_0_16_q8_1)
+#undef WMMA_CASE
+        default: break;
+        }
+    }
+#endif
     switch (type) {
         case GGML_TYPE_Q2_0:
             return ggml_cuda_mmq_util_funcs(
@@ -297,14 +343,6 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q8_0:
-#if defined(BASALT_MMQ_HIP_WMMA)
-            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
-                return ggml_cuda_mmq_util_funcs(
-                    ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
-            }
-#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
@@ -968,6 +1006,21 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 }
 
+// Whether the current card is an RDNA3 or RDNA4 one, asked at run time: the host's half of a HIP build is compiled once
+// for every card.
+static inline bool ggml_cuda_mmq_card_wmma() {
+#if defined(__HIPCC__)
+    static const bool yes = [] {
+        hipDeviceProp_t p{};
+        return hipGetDeviceProperties(&p, ggml_cuda_get_device()) == hipSuccess
+            && (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
+    }();
+    return yes;
+#else
+    return false;
+#endif
+}
+
 template <ggml_type type, bool fallback>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
@@ -975,10 +1028,14 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
+    const bool native = ggml_cuda_mmq_card_wmma();
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
         if (config.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+        if (native && J % config.rows_per_warp() != 0) {   // only the tiles with the native product (ggml_cuda_mmq_wmma_tile)
             continue;
         }
 
@@ -1069,7 +1126,8 @@ static void mul_mat_q_load_J(const size_t smpbo) {
     if constexpr (J <= 128) {
         if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type != GGML_TYPE_COUNT) {   // a tile size with a config
             const int nbytes_shared = (int) mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback));
-            if (nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
+            const bool used = !ggml_cuda_mmq_card_wmma() || J % ggml_cuda_mmq_get_config(type, J, fallback).rows_per_warp() == 0;
+            if (used && nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
                 ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback>);
                 mul_mat_q_raise_smem<type, J, fallback>(nbytes_shared);
                 if (ggml_cuda_mmq_get_stream_k(type, J, fallback))

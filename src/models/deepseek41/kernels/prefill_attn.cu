@@ -55,8 +55,14 @@ constexpr int kThreads = kBlockHeads * 16;   // 16 warps/block (4 warps/sub-core
 constexpr int kRowGroups = kBlockHeads / 16; // the warps split over the block's groups of 16 heads
 constexpr int kKeyLoads = 512 / kThreads;    // a tile's 32 key rows at 16 threads a row
 
+#if defined(__HIPCC__)
+constexpr int kSumParts = 4;                 // the matrix units' own tiles split a score's 512 dims four ways
+#else
+constexpr int kSumParts = 2;
+#endif
+
 constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
+                              (kSumParts * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
 #if defined(__HIPCC__)
 static_assert(kSmemBytes <= 65536, "the block's shared memory fits AMD's 64 KB");
@@ -87,8 +93,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
     uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][32]
-    float* alpha_s = sp + 2 * M * kMmaCells;
+    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [kSumParts][M][32]
+    float* alpha_s = sp + kSumParts * M * kMmaCells;
     float* l_s = alpha_s + M;
     int* row_ok = reinterpret_cast<int*>(l_s + M);
 
@@ -121,9 +127,19 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     l[1] = 1.f;
     if (tid < M) l_s[tid] = 1.f;
 
+#if defined(BASALT_HIP_KR)
+    // RDNA3 and RDNA4: the products in the matrix units' own layout (runtime.hpp kr_*), a lane one row of 16 of each operand.
+    static_assert(M == 16, "a warp's product covers the block's heads");
+    using F8 = float __attribute__((ext_vector_type(8)));
+    const int kr16 = lane & 15, krh = lane >> 4;
+    F8 acc[4];   // 16 heads x this warp's 64 dims
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = F8{0, 0, 0, 0, 0, 0, 0, 0};
+#else
     float acc[8][4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+#endif
 
     const int wn = a.win_n[t];
     const int64_t wstart = a.win_start[t];
@@ -135,6 +151,20 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const uint8_t* comp_base = static_cast<const uint8_t*>(a.comp);
 
     auto run_mma_tile = [&]() {
+#if defined(BASALT_HIP_KR)
+        {   // S = Q K^T: a warp takes 16 keys and 128 dims
+            const int kt = w & 1, part = w >> 1;
+            F8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int kb = part * 128 + kk * 16 + basalt::gpu::kr_from(krh);
+                c = basalt::gpu::kr_mul_f16(*reinterpret_cast<const basalt::gpu::kr_f16*>(qh + kr16 * kLd + kb),
+                                            *reinterpret_cast<const basalt::gpu::kr_f16*>(ks + (kt * 16 + kr16) * kLd + kb), c);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sp[(part * M + basalt::gpu::kr_row(krh, e)) * 32 + kt * 16 + kr16] = c[e];
+        }
+#else
         // S = Q K^T (2x-rate FP16 MMA per 32-dim pair, flushed to FP32 every kk for <3e-4 accuracy).
         {
             float cf[4] = {0.f, 0.f, 0.f, 0.f};
@@ -159,6 +189,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             sp[(kh * M + row + 8) * 32 + col] = cf[2];
             sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
         }
+#endif
         __syncthreads();
 
         // Online softmax: 2 heads/warp, 1 lane/key.
@@ -166,7 +197,10 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int h = w * 2 + hh;
-            const float sc = valid_lane ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) : -INFINITY;
+            float sum_s = sp[h * 32 + lane];
+#pragma unroll
+            for (int q = 1; q < kSumParts; ++q) sum_s += sp[(q * M + h) * 32 + lane];
+            const float sc = valid_lane ? sum_s : -INFINITY;
             float mx = sc;
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -186,6 +220,28 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
         __syncthreads();
 
+#if defined(BASALT_HIP_KR)
+        {   // O = O * alpha + P V
+            F8 al;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) al[e] = alpha_s[basalt::gpu::kr_row(krh, e)];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[j] *= al;
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                const int kf = s2 * 16 + basalt::gpu::kr_from(krh);
+                const basalt::gpu::kr_f16 pv = *reinterpret_cast<const basalt::gpu::kr_f16*>(ph + kr16 * kPLd + kf);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    basalt::gpu::kr_f16 v;
+#pragma unroll
+                    for (int i = 0; i < basalt::gpu::kKrVals; ++i)
+                        v[i] = __builtin_bit_cast(_Float16, ks[(kf + i) * kLd + dq * 64 + j * 16 + kr16]);
+                    acc[j] = basalt::gpu::kr_mul_f16(pv, v, acc[j]);
+                }
+            }
+        }
+#else
         // O = O * alpha + P V (2x-rate FP16 MMA per 32-key tile -> FP32 acc[]).
         {
             const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
@@ -217,6 +273,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 acc[j][2] += f1.x; acc[j][3] += f1.y;
             }
         }
+#endif
     };
 
     // Phase 1: Window rows (FP8 packed or FP16).
@@ -338,9 +395,28 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 
     __syncthreads();
     // Normalize, apply fused inverse RoPE on dims 448..511 (dq == 7), and store float2 to a.out.
+    const float pos_f = (float) a.pos[t];
+#if defined(BASALT_HIP_KR)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int dd = dq * 64 + j * 16 + kr16;
+        const float step = dq == 7 ? a.rope.step[(dd - kAttnNopeDim) >> 1] : 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int row = basalt::gpu::kr_row(krh, e);
+            float v = acc[j][e] / l_s[row];
+            if (dq == 7) {   // the pair's other dim is the neighbour lane's
+                const float o = __shfl_xor_sync(0xffffffffu, v, 1);
+                float x0 = (kr16 & 1) ? o : v, x1 = (kr16 & 1) ? v : o;
+                rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
+                v = (kr16 & 1) ? x1 : x0;
+            }
+            a.out[((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd] = v;
+        }
+    }
+#else
     const int row = rg * 16 + (lane >> 2);
     const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
-    const float pos_f = (float) a.pos[t];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int dd = dq * 64 + j * 8 + (lane & 3) * 2;
@@ -354,6 +430,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
     }
+#endif
 }
 
 void check(const char* what) {

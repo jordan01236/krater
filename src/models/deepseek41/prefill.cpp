@@ -248,7 +248,7 @@ public:
         uint64_t ahead_need[2] = {0, 0};
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
+            if (pairs >= prefillp::ahead_pairs()) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }
@@ -331,8 +331,11 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
-            const int T = std::min(cap_, n - off);
+        // the odd-sized chunk goes first: the last chunks run the layers past skip_layer too, which read as much from the
+        // file for a short remainder as for a whole chunk
+        const int first = n > cap_ && n % cap_ != 0 ? n % cap_ : cap_;
+        for (int off = 0, T = 0; off < n; off += T) {
+            T = std::min(off == 0 ? first : cap_, n - off);
             err_.clear();
             const int rem = n - off - T;
             const int32_t* next_ptr = nullptr;

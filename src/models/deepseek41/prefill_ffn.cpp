@@ -272,7 +272,7 @@ public:
             stop_prefetch();
             ahead_ = false;
             ahead_primed_ = true;
-            if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+            if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::ahead_pairs()) {
                 ahead_ = start_ahead();
                 if (ahead_) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -311,7 +311,7 @@ public:
         if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
             ahead_ = false;
-            if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+            if (tier_ && (int64_t) T * K >= prefillp::ahead_pairs()) ahead_ = start_ahead();
         }
         ahead_primed_ = false;
         if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -927,7 +927,7 @@ private:
                     int32_t* map_h, void* stream, std::string& err) {
         const int K = g_.n_used;
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-        if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
+        if ((int64_t) T * K >= prefillp::ahead_pairs()) return true;
         int pinned = 0;
         for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
         if (pinned == 0 && !tier_->peer()) return true;
@@ -1390,40 +1390,43 @@ private:
         pf_on_ = false;
     }
 
+    // Each reader takes the next piece of the order as soon as its ring slot is free, so the drive always has kReadThreads
+    // reads queued: reading a freed batch and waiting for its last blob left it with few or none between the batches.
+    // pf_ready_ counts the pieces read without a gap.
     void prefetch_loop(int nl) {
-        for (int l = 0; l < nl; ++l) {
-            const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
-            const std::vector<int>& list = pf_list_[(size_t) l];
-            for (size_t i0 = 0; i0 < list.size();) {
-                const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;
-                int64_t room = 0;
+        const int64_t total = pf_base_[(size_t) nl];
+        std::vector<uint8_t> done((size_t) std::max<int64_t>(1, ring_pieces_), 0);   // by ring slot (pf_mu_)
+        int64_t next = 0;                                                            // (pf_mu_)
+        auto worker = [&] {
+            for (;;) {
+                int64_t s = 0;
                 {
                     std::unique_lock<std::mutex> lk(pf_mu_);
-                    pf_cv_.wait(lk, [&] { return pf_stop_ || s0 < pf_released_ + ring_pieces_; });
+                    if (next >= total) return;
+                    s = next++;
+                    pf_cv_.wait(lk, [&] { return pf_stop_ || s < pf_released_ + ring_pieces_; });
                     if (pf_stop_) return;
-                    room = pf_released_ + ring_pieces_ - s0;
                 }
-                const size_t i1 = std::min(list.size(), i0 + (size_t) room);
-                auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
-                std::atomic<bool> ok{true};
-                std::atomic<size_t> next{i0};
-                auto worker = [&] {
-                    for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
-                    }
-                };
-                std::vector<std::thread> th;
-                for (int i = 1; i < std::min<int>(kReadThreads, (int) (i1 - i0)); ++i) th.emplace_back(worker);
-                worker();
-                for (std::thread& t : th) t.join();
+                const size_t l = (size_t) (std::upper_bound(pf_base_.begin(), pf_base_.begin() + nl + 1, s) - pf_base_.begin()) - 1;
+                const ExpertLayer& el = m_.pack().experts[(size_t) tier_lo_ + l];
+                const uint64_t off = m_.pack().experts_range.offset + el.offset +
+                                     (uint64_t) pf_list_[l][(size_t) (s - pf_base_[l])] * el.blob_bytes;
+                const bool ok = platform::pread_all(m_.experts_fd(), ring_ + (size_t) (s % ring_pieces_) * slot_, el.blob_bytes, off);
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 if (!ok) pf_failed_ = true;
-                pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
-                pf_cv_.notify_all();
-                i0 = i1;
+                done[(size_t) (s % ring_pieces_)] = 1;
+                const int64_t before = pf_ready_;
+                while (pf_ready_ < total && done[(size_t) (pf_ready_ % ring_pieces_)]) {
+                    done[(size_t) (pf_ready_ % ring_pieces_)] = 0;
+                    ++pf_ready_;
+                }
+                if (pf_ready_ != before || !ok) pf_cv_.notify_all();
             }
-        }
+        };
+        std::vector<std::thread> th;
+        for (int i = 1; i < (int) std::min<int64_t>(kReadThreads, total); ++i) th.emplace_back(worker);
+        worker();
+        for (std::thread& t : th) t.join();
     }
 
     // y[nc][rows] = x . W^T over bounds {0, nc}
