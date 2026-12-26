@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/q80_vhead.cu - see include/basalt/models/qwen4exp/kernels/q80_vhead.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -356,7 +357,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_wmma_gfx11_kernel
                                                                                const Q81Block* x,
                                                                                float* __restrict__ y, int n_out,
                                                                                int ncols) {
-#if defined(__GFX11__)
+#if defined(BASALT_HIP_KR)
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
     extern __shared__ __align__(16) uint8_t sm[];
@@ -416,8 +417,8 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_wmma_gfx11_kernel
                     __builtin_memcpy(&va0, &a0, 16);
                     __builtin_memcpy(&va1, &a1, 16);
                     v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va0, true, vb0, d, false);
-                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va1, true, vb1, d, false);
+                    d = basalt::gpu::kr_wmma_i8(va0, vb0, d);
+                    d = basalt::gpu::kr_wmma_i8(va1, vb1, d);
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         const float w0 = dw[(l_half + 2 * e) * NB + b];
@@ -481,7 +482,7 @@ void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, c
         cudaDeviceProp prop{};
         arch_major[arch_dev] = (cudaGetDeviceProperties(&prop, arch_dev) == cudaSuccess) ? prop.major : -1;
     }
-    if (arch_major[arch_dev] == 11) {
+    if (basalt::gpu::kr_card("vhead")) {
         launch_wide_gfx11<NB>(w, x, y, n_out, ncols, s);
         return;
     }

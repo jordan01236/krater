@@ -40,7 +40,7 @@ struct G11Args {
     uint16_t* act_out;
 };
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 // eight E2M1 codes (nibble j = value j) as BF16 pairs in the order (0,2) (4,6) (1,3) (5,7)
 __device__ __forceinline__ void codes8(uint32_t w, uint32_t* o) {
     constexpr uint32_t H1 = 0x40404040u, H0 = 0x3F3F3F00u, L1 = 0xC0804000u, L0 = 0xC0800000u;
@@ -73,7 +73,7 @@ __device__ __forceinline__ float half_of(uint32_t two, int i) {
 
 template <bool GLU, int SL, int kTiles, int kWaves>
 __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int kPartRows = 16 * kTiles, kParts = kWaves / SL, kOut = GLU ? kParts / 2 : kParts;   // parts of a block, parts of its output rows
     __shared__ float sums[kParts][SL][32][kTiles * 8];
     const int w8 = threadIdx.x >> 5, wave = w8 % SL, part = w8 / SL, lane = threadIdx.x & 31, l16 = lane & 15;
@@ -142,7 +142,7 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
                     basalt::gpu::wmma_v16bf16 vb;
                     __builtin_memcpy(&vb, ub, 32);
                     const basalt::gpu::wmma_v8f32 zero = {0, 0, 0, 0, 0, 0, 0, 0};
-                    const basalt::gpu::wmma_v8f32 d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, zero);
+                    const basalt::gpu::wmma_v8f32 d = basalt::gpu::kr_wmma_bf16(va, vb, zero);
                     const float sc = half_of(s2[t][g >> 1], g & 1);
 #pragma unroll
                     for (int m = 0; m < 8; ++m) acc[t][m] = fmaf(d[m], sc, acc[t][m]);
@@ -191,7 +191,7 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
 
 bool nvfp4_g11(const Call& c, const void* act, int T, void* stream) {
     const bool glu = c.epi == Epilogue::SwiGLU;
-    if (c.fmt != Format::Nvfp4 || c.K % 64 != 0 || c.K < 2048 || !basalt::gpu::has_gfx11_wmma()) return false;
+    if (c.fmt != Format::Nvfp4 || c.K % 64 != 0 || c.K < 2048 || !basalt::gpu::kr_card("window")) return false;
     // slices, tiles a wave, waves a block: few long jobs for large matrices, short ones where the last blocks would run on an
     // empty card (Glimmer's down: 208 blocks on 192 places took two rounds)
     int64_t rows = 0;

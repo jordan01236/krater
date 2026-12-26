@@ -45,7 +45,7 @@ __device__ __forceinline__ void load_row(const uint8_t* __restrict__ w, int64_t 
         const uint4* h = reinterpret_cast<const uint4*>(row + i8p::hi4_at(blk, r));
         const uint4* l = reinterpret_cast<const uint4*>(row + i8p::lo4_at(blk, r));
         if constexpr (Stream) {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_KR)
             using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
             const v4u32 hv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(h));
             b[i].hi4 = make_uint4(hv[0], hv[1], hv[2], hv[3]);
@@ -95,7 +95,7 @@ __device__ __forceinline__ int dot_block(const uint32_t (&w)[8], int4 a, int4 e,
     return __dp4a((int) w[7], e.w, s);
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 // v[j] summed over the warp, for lane j alone (j < NC <= 8): each of the first three steps halves the columns a lane
 // carries, so eight columns take 9 exchanges in place of 40.
 template <int NC>
@@ -138,7 +138,7 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
         v[j] = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
         v[j] = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v[j]);
     }
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int mine = column_sum<NC>(v, lane);
 #pragma unroll
     for (int j = 0; j < NC; ++j) s[j] = mine;
@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     // the column sums: a warp a column, lane L its blocks L and L + 32 (|x| <= 127)
     for (int j = warp; j < NC; j += WPB) {
         int sum = 0, sabs = 0;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
         int sq = 0;
 #endif
 #pragma unroll
@@ -205,7 +205,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     sum = __dp4a(vv[c], 0x01010101, sum);
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
                     sq = __dp4a(vv[c], vv[c], sq);
 #endif
                     sabs = __dp4a((int) __vabs4((unsigned) vv[c]), 0x01010101, sabs);
@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
             off[j][0] = -128 * sum + 15 * ((sum - sabs) / 2);
             off[j][1] = -128 * sum + 15 * ((sum + sabs) / 2);
         }
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
         sq = __reduce_add_sync(0xffffffffu, sq);
         if (lane == 0) {
             const float mid = -120.5f * (float) sum, wide = spread * sqrtf((float) sq + spread_x) + 1.0f;
@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
             v[j] = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
             v[j] = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v[j]);
         }
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
         c = column_sum<NC>(v, lane);
 #else
 #pragma unroll

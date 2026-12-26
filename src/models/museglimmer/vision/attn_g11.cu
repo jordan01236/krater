@@ -45,7 +45,7 @@ __global__ void qkv_tiles_k(const float* g, const float* bias, const int32_t* or
     }
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef float v8f __attribute__((ext_vector_type(8)));
 using v4u = unsigned __attribute__((ext_vector_type(4), aligned(4)));
@@ -72,7 +72,7 @@ __device__ __forceinline__ float other_half(float v) {   // the lane 16 away
 __global__ void __launch_bounds__(kWaves * 32) vision_attn_g11_k(const uint16_t* __restrict__ qt, const uint16_t* __restrict__ kt,
                                                                  const uint16_t* __restrict__ vt, const int32_t* __restrict__ span,
                                                                  int n, int heads, float scale, float* __restrict__ out) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31, r = lane & 15, half = lane >> 4;
     const int tile = (int) blockIdx.x * kWaves + wave, h = blockIdx.y, chunks = (n + kT - 1) / kT;
     if (tile >= chunks) return;
@@ -129,8 +129,8 @@ __global__ void __launch_bounds__(kWaves * 32) vision_attn_g11_k(const uint16_t*
 #pragma unroll
             for (int i = 0; i < G; ++i) {
                 const int t = t0 + i;
-                if (t < HT) s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cur[i], q[t], s);
-                else o[t - HT] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cur[i], p, o[t - HT]);
+                if (t < HT) s = basalt::gpu::kr_wmma_f16(cur[i], q[t], s);
+                else o[t - HT] = basalt::gpu::kr_wmma_f16(cur[i], p, o[t - HT]);
             }
 #pragma unroll
             for (int i = 0; i < G; ++i) cur[i] = nxt[i];
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(kWaves * 32) vision_attn_g11_k(const uint16_t*
 bool attention_g11_here() {
     static const bool yes = [] {
         const char* e = std::getenv("BASALT_KRATER_GLIMMER_VISION");   // 0: the ported attention
-        return !(e && e[0] == '0') && basalt::gpu::has_gfx11_wmma();
+        return !(e && e[0] == '0') && basalt::gpu::kr_card("gvis");
     }();
     return yes;
 }

@@ -11,7 +11,7 @@
 #include <cstring>
 #include <type_traits>
 namespace basalt::prefill::krater {
-#if defined(__GFX11__)
+#if defined(BASALT_HIP_KR)
 using v4i32 = int __attribute__((ext_vector_type(4)));
 using v8i32 = int __attribute__((ext_vector_type(8)));
 using v8f32 = float __attribute__((ext_vector_type(8)));
@@ -52,7 +52,7 @@ template <int M, int SP, bool F8>
 __global__ void __launch_bounds__(256) krater_gemm_kernel(const void* __restrict__ w_, const void* __restrict__ ws, int rows, int K,
                                                           const void* __restrict__ a_, const float* __restrict__ as, int tokens,
                                                           void* __restrict__ dst, int64_t ld, int epi) {
-#if defined(__GFX11__)
+#if defined(BASALT_HIP_KR)
     using Acc = std::conditional_t<F8, v8f32, v8i32>;
     using S = std::conditional_t<F8, float, int>;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l = lane & 15, half = lane >> 4;
@@ -94,11 +94,11 @@ __global__ void __launch_bounds__(256) krater_gemm_kernel(const void* __restrict
                     if constexpr (F8) {
                         const v16f16 bv = e4m3x16(b[h][j + u]);
 #pragma unroll
-                        for (int m = 0; m < M; ++m) acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(e4m3x16(x[m][u]), bv, acc[m]);
+                        for (int m = 0; m < M; ++m) acc[m] = basalt::gpu::kr_wmma_f16(e4m3x16(x[m][u]), bv, acc[m]);
                     } else {
 #pragma unroll
                         for (int m = 0; m < M; ++m)
-                            acc[m] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x[m][u], true, b[h][j + u], acc[m], false);
+                            acc[m] = basalt::gpu::kr_wmma_i8(x[m][u], b[h][j + u], acc[m]);
                     }
                 }
             }

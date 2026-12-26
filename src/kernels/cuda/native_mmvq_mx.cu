@@ -117,7 +117,7 @@ template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = fal
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
-                                              const int* __restrict__ gather = nullptr) {
+                                              const int* __restrict__ gather = nullptr, int n_listed = 0) {
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
@@ -128,8 +128,10 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     const int wp_lo = wp & 7, wp_hi = wp >> 3;
     const int nb = n_in / 32;
     const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = w_base + (int64_t) (GATHER ? gather[row0 + g] : row0 + g) * rb;
-    const uint8_t* wrb = GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
+    // a list's last block: the places past its count hold whatever the buffer had, so they read the block's first row
+    const auto listed = [&](int i) { return (int64_t) gather[row0 + i < n_listed ? row0 + i : row0]; };
+    const uint8_t* wra = w_base + (GATHER ? listed(g) : (int64_t) (row0 + g)) * rb;
+    const uint8_t* wrb = GATHER ? w_base + listed(8 + g) * rb : wra + 8 * rb;
     // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
     const uint32_t* xg[CT];
     const uint32_t* x0[CT];
@@ -350,7 +352,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_grouped_kernel(const uint8_t
 }
 
 /// Listed rows: column blockIdx.y's rows list[c * cap + i] for i < count[c] (16 a block), their logits into
-/// y[c * cap + i]. The list is padded with valid rows to a multiple of 16.
+/// y[c * cap + i]. A last block that the list does not fill reads its first row in the places left over.
 __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
                                                            int n_in, const int* __restrict__ list,
                                                            const int* __restrict__ count, int cap, float* __restrict__ Y) {
@@ -361,7 +363,7 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
     if (row0 >= count[c]) return;   // block-uniform
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     mx_mmvq_stage<46, 1, 16, false, 16, true>(W, X + (int64_t) c * x_col_words, Y + (int64_t) c * cap, n_in, 1,
-                                              x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
+                                              x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap, count[c]);
 }
 
 #if defined(__HIPCC__)
@@ -390,7 +392,7 @@ __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_ke
                                                                       float* __restrict__ Y, int n_in, int64_t y_stride, int ncols,
                                                                       const int* __restrict__ list, const int* __restrict__ count,
                                                                       float cap) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using half2 = _Float16 __attribute__((ext_vector_type(2)));
     __shared__ float part[kDotWaves * (ACT ? 2 : 1)][CT][32];
     pdl_wait();
@@ -513,7 +515,7 @@ __global__ void __launch_bounds__(kDotWaves * (ACT ? 64 : 32)) mxfp8_mmvq_dot_ke
 // BASALT_KRATER_DOT=0: the replayed fragments instead.
 bool dot_product() {
     static const bool on = std::getenv("BASALT_KRATER_DOT") == nullptr || std::getenv("BASALT_KRATER_DOT")[0] != '0';
-    return on && basalt::gpu::has_gfx11_wmma();
+    return on && basalt::gpu::kr_card("dot");
 }
 #endif
 

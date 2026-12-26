@@ -715,7 +715,7 @@ __global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x,
             if (r0 + r < n_out) {
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
                     wv[r][s] = __builtin_nontemporal_load(&wr[r][t + s * 256]);
 #else
                     wv[r][s] = wr[r][t + s * 256];
@@ -743,7 +743,7 @@ __global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x,
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 if (r0 + r >= n_out) break;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
                 const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
 #else
                 const uint32_t weight = wr[r][pair];

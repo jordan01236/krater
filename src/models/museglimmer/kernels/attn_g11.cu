@@ -58,7 +58,7 @@ __device__ __forceinline__ void slice_of(const G11& a, int pos, int c, int& lo, 
     lo = max(first, s << lg), hi = (int) min((int64_t) pos, (((int64_t) s + 1) << lg) - 1);
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ uint32_t other_half(uint32_t u) {   // the lane 16 away
@@ -99,7 +99,7 @@ __device__ __forceinline__ uint4 channels(const void* base, int64_t cs, int64_t 
 // grid (rows / kRG, key/value heads, slices): a wave a row
 template <int KF, int kRG>
 __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int kT = kRG * 32, NX = 2 * 512 / kT;   // threads, the 16-byte pieces of 32 keys and values a thread loads
     __shared__ __align__(16) __half Kt[32 * kKLd];
     __shared__ __align__(16) __half Vt[HD * kVLd];
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
             const uint4 two[2] = {p[0], p[1]};
             v16h kf;
             __builtin_memcpy(&kf, two, 32);
-            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf[ks], s);
+            s = basalt::gpu::kr_wmma_f16(kf, qf[ks], s);
         }
         float mx = -INFINITY;
 #pragma unroll
@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
                 for (int k = 0; k < 16; ++k) v[k] = at[k] < 0 ? __ushort_as_half((unsigned short) 0) : Vt[(d * 16 + row16) * kVLd + at[k]];
                 v16h vf;
                 __builtin_memcpy(&vf, v, 32);
-                o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, o[d]);
+                o[d] = basalt::gpu::kr_wmma_f16(vf, pf, o[d]);
                 asm volatile("" : "+v"(o[d]));
             }
         } else {
@@ -243,7 +243,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
                 two[1].x &= keep[4], two[1].y &= keep[5], two[1].z &= keep[6], two[1].w &= keep[7];
                 v16h vf;
                 __builtin_memcpy(&vf, two, 32);
-                o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, o[d]);
+                o[d] = basalt::gpu::kr_wmma_f16(vf, pf, o[d]);
                 asm volatile("" : "+v"(o[d]));
             }
         }
@@ -281,7 +281,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 // grid (rows * heads): a row's slices merged in the order of their keys, times sigmoid(gate), as the next product's bf16 rows
 template <int N>
 __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     __shared__ float wt[N];
     __shared__ float inv_l;
     const int H = a.n_kv * G, row = blockIdx.x / H, head = blockIdx.x % H, d = threadIdx.x;
@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 
 bool attn_g11(const Attn& d, int rows, cudaStream_t st) {
     static const char* off = std::getenv("BASALT_KRATER_GLIMMER_ATTN");
-    if (d.kv.at.n > 0 || d.stq_suh || d.sh.hd != HD || d.sh.n_head != d.sh.n_kv * G || (off && off[0] == '0') || !basalt::gpu::has_gfx11_wmma())
+    if (d.kv.at.n > 0 || d.stq_suh || d.sh.hd != HD || d.sh.n_head != d.sh.n_kv * G || (off && off[0] == '0') || !basalt::gpu::kr_card("gattn"))
         return false;
     G11 a;
     a.q = d.q, a.pos = d.pos, a.gate = d.gate, a.ld_gate = d.ld_gate, a.kv = d.kv.c[0], a.out = d.scratch;

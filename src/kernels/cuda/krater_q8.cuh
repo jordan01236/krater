@@ -18,7 +18,7 @@ __device__ __forceinline__ KrRow kr_row_at(const Seg* segs, int g, int k) {
     const Seg& sg = segs[si];
     return KrRow{sg.codes + (int64_t) g * k, sg.scales + (int64_t) g * (k >> 5) * 2, sg.y + g, sg.ld_y};
 }
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using kr_v4u = unsigned __attribute__((ext_vector_type(4)));
 using kr_gv4u = __attribute__((address_space(1))) kr_v4u;
 using kr_gu16 = __attribute__((address_space(1))) uint16_t;
@@ -63,7 +63,7 @@ __device__ __forceinline__ float kr_token_sum(float (&a)[TC], int lane) {
 
 template <int TC>
 __global__ void __launch_bounds__(256) kr_q8_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt, int total, int per) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     alignas(16) __shared__ uint4 sx[TC][4][2][32];   // [token][512 columns][half of a lane's 16][lane]
     __shared__ float unit[TC];
     __shared__ unsigned char seg_bytes[sizeof(Seg) * kMaxSegs];
@@ -184,7 +184,7 @@ inline bool krater_takes(const Segs& segs, int64_t k) {
         int dev = 0;
         hipDeviceProp_t prop{};
         return (e == nullptr || std::atoi(e) != 0) && hipGetDevice(&dev) == hipSuccess &&
-               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+               basalt::gpu::kr_card("q8");
     }();
     static const int from = [] {
         const char* e = std::getenv("BASALT_KRATER_Q8_MIN");

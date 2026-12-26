@@ -4,6 +4,7 @@
 // q8_schedule.cuh (Q8A16MmaSchedule) and the tile tables of src/ops/linear/split/q8/shapes/n6144_k2048.cu,
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -292,7 +293,7 @@ bool dq_on() {
         int dev = 0;
         hipDeviceProp_t prop{};
         return dq_bits() != 0 && hipGetDevice(&dev) == hipSuccess &&
-               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+               basalt::gpu::kr_card("q8mma");
     }();
     return on;
 }

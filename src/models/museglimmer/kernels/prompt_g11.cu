@@ -28,7 +28,7 @@ namespace {
 
 constexpr int kThreads = 256;
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
 using v2h = _Float16 __attribute__((ext_vector_type(2)));
@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
                                                              const uint8_t* __restrict__ ws2, const float* __restrict__ su,
                                                              int64_t rows, int64_t K, const uint16_t* __restrict__ act, float act_inv,
                                                              int tokens, void* __restrict__ dst, int64_t ld, float out_f, int group) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     __shared__ __align__(16) uint4 sa[128][8];
     __shared__ __align__(16) uint4 sw[128][8];
     constexpr int kRowsB = GLU ? 64 : 128;   // output rows a block
@@ -132,8 +132,8 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
                 // GLU: a wave takes the same 32 rows of both matrices, so its lanes hold both factors
                 const int r = GLU ? wn * 32 + (j & 1) * 16 + (j >> 1) * 64 + l16 : wr + j * 16;
                 const v16h b = row16(sw[r], ks, r);
-                acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc[0][j]);
-                acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc[1][j]);
+                acc[0][j] = basalt::gpu::kr_wmma_f16(a0, b, acc[0][j]);
+                acc[1][j] = basalt::gpu::kr_wmma_f16(a1, b, acc[1][j]);
             }
             __builtin_amdgcn_sched_barrier(0);
         }
@@ -202,7 +202,7 @@ bool prompt_g11_here() {
     static const bool on = [] {
         const char* e = std::getenv("BASALT_KRATER_GLIMMER_READ");   // 0: the release's FP4 activations, for measuring
         int n = 0;
-        return (e == nullptr || e[0] != '0') && basalt::gpu::has_gfx11_wmma() && cudaGetDeviceCount(&n) == cudaSuccess;
+        return (e == nullptr || e[0] != '0') && basalt::gpu::kr_card("gread") && cudaGetDeviceCount(&n) == cudaSuccess;
     }();
     return on;
 #else

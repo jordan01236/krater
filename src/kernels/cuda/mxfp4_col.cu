@@ -12,7 +12,7 @@ namespace {
 
 constexpr int kRowsK = 768, kColsK = 4096, kCells = kColsK / 32, kWaves = 32;
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v8u = unsigned __attribute__((ext_vector_type(8)));
 using cv8u = const __attribute__((address_space(4), aligned(4))) v8u;
 using cu32 = const __attribute__((address_space(4))) uint32_t;
@@ -33,7 +33,7 @@ __device__ __forceinline__ uint32_t twice(uint32_t n) {
 
 template <int NC>
 __device__ __forceinline__ void entries(const uint8_t* w, const uint8_t* hq, int e, int wave, int lane, float* part) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     float acc[NC][4] = {};
     const bool top = lane >= 16;
     const int d4 = 4 * (lane & 15);
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(kWaves * 32) mxfp4_down_col_kernel(const unsig
                                                                      const int32_t* __restrict__ n_groups,
                                                                      const int32_t* __restrict__ ent_dst, const uint8_t* __restrict__ hq,
                                                                      size_t down_off, float* __restrict__ out) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float part[2 * kColStripe * kWaves];

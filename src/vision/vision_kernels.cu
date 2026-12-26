@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
                                                     int q_begin, int q_end, float scale_log2) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     // LOCAL PATCH (gfx11): the same product on whole 16 x 16 x 16 WMMA instructions, where the m16n8k16 form below fills
     // half of each.  A warp holds 16 queries: scores are keys x queries, the output dims x queries; V is staged
     // transposed once a stage, so its fragments load whole.
@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
                 const uint4* src = reinterpret_cast<const uint4*>(&wK[(t * 16 + col) * DS + kk * 16]);
                 const uint4 x[2] = {src[0], src[1]};
                 __builtin_memcpy(&kf, x, 32);
-                sc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf[kk], sc[t]);
+                sc[t] = basalt::gpu::kr_wmma_f16(kf, qf[kk], sc[t]);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
                 const uint4* src = reinterpret_cast<const uint4*>(&wV[(dt * 16 + col) * VS + t * 16]);
                 const uint4 x[2] = {src[0], src[1]};
                 __builtin_memcpy(&vf, x, 32);
-                acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[t], acc[dt]);
+                acc[dt] = basalt::gpu::kr_wmma_f16(vf, pf[t], acc[dt]);
             }
         }
     }

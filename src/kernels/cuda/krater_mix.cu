@@ -1,4 +1,5 @@
 // src/kernels/cuda/krater_mix.cu - Krater (gfx11): see krater_mix.hpp.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/krater_mix.hpp"
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/log.hpp"
@@ -23,7 +24,7 @@ __global__ void __launch_bounds__(256) weights_kernel(const uint8_t* __restrict_
     dst[(size_t) (((c % kT) / 32 * kRows + r) * 32 + c % 32) * kPer + c / kT] = __half_as_ushort(__float2half_rn(v));
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v2h = _Float16 __attribute__((ext_vector_type(2)));
 using v2u = unsigned __attribute__((ext_vector_type(2)));
 using gv2u = __attribute__((address_space(1))) v2u;
@@ -42,7 +43,7 @@ __device__ __forceinline__ float wave_sum(float v) {
 // columns, the others the closing convolution's rows: no block waits for another, and the sums keep their order.
 template <bool ADD, int P>
 __global__ void __launch_bounds__(kT) mix_kernel(const Args a) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int kNg = kGroups / (P / 2), kMine = 2 * kNg, kCols = kNg * (kIn / kGroups) / kT;   // groups, rows, columns a lane
     static_assert(kNg % kChunk == 0 && kCols >= 1);
     __shared__ float red[2][kT / 32];
@@ -167,7 +168,7 @@ bool takes(int64_t n_embd, int conv_group, int T) {
         int dev = 0;
         hipDeviceProp_t prop{};
         return (e == nullptr || std::atoi(e) != 0) && hipGetDevice(&dev) == hipSuccess &&
-               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+               basalt::gpu::kr_card("mix");
     }();
     return on && n_embd == kIn && conv_group == kIn / kGroups && T >= 1 && T <= 64;
 #else

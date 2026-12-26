@@ -18,6 +18,7 @@
 // The canonical projections use their explicit Q8_0/Q8_K activation images. The scalar gate reads the original F32
 // input and uses the BF16 MMVF plus an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1
 // MMVQ and FP32 SwiGLU.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -136,7 +137,7 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
                 using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
                 const v4u32 pv = __builtin_nontemporal_load(
                     reinterpret_cast<const v4u32*>(wr + (size_t) (s0 + i) * 512));
@@ -260,7 +261,7 @@ static bool hip_shexp_is_gfx11() {
     if (cached[dev] == 0) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            cached[dev] = (prop.major == 11) ? 1 : -1;
+            cached[dev] = basalt::gpu::kr_card("shexp") ? 1 : -1;
         } else {
             cached[dev] = -1;
         }
@@ -269,7 +270,7 @@ static bool hip_shexp_is_gfx11() {
 }
 
 __device__ __forceinline__ uint4 hip_shexp_load16(const uint8_t* p) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
     const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
     return make_uint4(pv[0], pv[1], pv[2], pv[3]);

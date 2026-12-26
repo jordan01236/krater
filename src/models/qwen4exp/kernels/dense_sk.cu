@@ -9,6 +9,7 @@
 // logical warp's blocks added in order (acc = fmaf(d_x, dot, acc)), the logical warps' sums in dense_tc's order, the row
 // scale last.  Logical warp w = 4 q + h owns blocks 16 c + 4 h .. + 3 of the 512-value chunks c = q, q + Q, .. (Q = 2
 // at K = 2048, the pair kernel; 6 at K = 4096, the one-matrix kernel's 24 logical warps).
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -581,7 +582,7 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_wmma_gfx11_kernel(
     const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
     const uint8_t* __restrict__ x, int ncols) {
-#if defined(__GFX11__)
+#if defined(BASALT_HIP_KR)
     using C = Chain<CH>;
     using S = Steps<CH>;
     using v4i32 = int __attribute__((ext_vector_type(4)));
@@ -667,8 +668,8 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_wmma_gfx11_kernel(
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
                     v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va0[mi], true, vb0, d, false);
-                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va1[mi], true, vb1, d, false);
+                    d = basalt::gpu::kr_wmma_i8(va0[mi], vb0, d);
+                    d = basalt::gpu::kr_wmma_i8(va1[mi], vb1, d);
 #pragma unroll
                     for (int e = 0; e < 8; ++e) acc[mi][ni][e] = fmaf(s, (float) d[e], acc[mi][ni][e]);
                 }
@@ -882,7 +883,7 @@ template <int T, int CH>
 __global__ void __launch_bounds__(256) krater_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                         const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                         const uint8_t* __restrict__ x) {
-#if defined(__GFX11__)
+#if defined(BASALT_HIP_KR)
     static_assert(CH == 4 || CH == 8, "K = 2048 or 4096");
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
@@ -940,8 +941,8 @@ __global__ void __launch_bounds__(256) krater_sk_kernel(const uint8_t* __restric
             __builtin_memcpy(&a0, &wv[ii][2 * k], 16);
             __builtin_memcpy(&a1, &wv[ii][2 * k + 1], 16);
             v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
-            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d, false);
+            d = basalt::gpu::kr_wmma_i8(a0, b0, d);
+            d = basalt::gpu::kr_wmma_i8(a1, b1, d);
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = fmaf(s, (float) d[e], acc[e]);
         }
@@ -990,7 +991,7 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                 sm_count[dev] = prop.multiProcessorCount;
             }
         }
-        if (dev >= 0 && dev < 64 && arch_major[dev] == 11) {
+        if (dev >= 0 && dev < 64 && (arch_major[dev] == 11 || (arch_major[dev] == 12 && basalt::gpu::kr_card("sk1")))) {
             constexpr int R = (CH == 4) ? 4 : 2;
             const int max_blocks = (n0 + n1) / R;
             const int mult = 8;
@@ -1008,7 +1009,7 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
             cudaDeviceProp prop{};
             int dev = 0;
             (void) cudaGetDevice(&dev);
-            const bool g11 = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 11;
+            const bool g11 = basalt::gpu::kr_card("sk");
             const int v = e != nullptr ? std::atoi(e) : (CH == 4 ? 3 : 4);   // measured
             return g11 && v > 0 ? v : 1 << 30;
         }();

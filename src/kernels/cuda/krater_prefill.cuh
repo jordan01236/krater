@@ -13,7 +13,7 @@ struct KrRowW { int v[4][4]; float d[4]; };   // a lane's four 16-value runs of 
 
 template<int STEP>
 __device__ __forceinline__ void kr_pre_load(const uint8_t* row, int t, KrRowW& w) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
     const int iqs = t & 3;
     const block_nvfp4* base = (const block_nvfp4*) row + (t >> 2);
@@ -35,7 +35,7 @@ __device__ __forceinline__ void kr_pre_load(const uint8_t* row, int t, KrRowW& w
 // s[c][r] = the lane's part of activation x[c] . row w[r]
 template<int STEP, int N>
 __device__ __forceinline__ void kr_pre_dot(const KrRowW (&w)[2], const uint8_t* const (&x)[N], int t, float (&s)[N][2]) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v4u32_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
     const uint32_t o0 = (uint32_t) ((t >> 2) * 2 + ((t & 3) >> 1)) * 36u, half = 4u + 16u * (t & 1);
 #pragma unroll

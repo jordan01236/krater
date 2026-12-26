@@ -446,7 +446,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int GP_LD = 2 * GP_HV + 8;
     constexpr int GP_JW = (2 * GP_HV) / 16;
     constexpr int GP_KS = 32;
@@ -540,9 +540,9 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
                 };
                 __builtin_memcpy(&vb, p, 32);
                 if constexpr (sizeof(In) == 4) {
-                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va_lo, vb, acc[j]);
+                    acc[j] = basalt::gpu::kr_wmma_bf16(va_lo, vb, acc[j]);
                 }
-                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va_hi, vb, acc[j]);
+                acc[j] = basalt::gpu::kr_wmma_bf16(va_hi, vb, acc[j]);
             }
         }
         __syncthreads();

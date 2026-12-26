@@ -19,6 +19,7 @@
 // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include "basalt/gpu/runtime.hpp"
@@ -145,7 +146,7 @@ __device__ __forceinline__ std::uint16_t hip_e4m3_to_f16_bits(std::uint8_t c) {
 #endif
 
 __device__ __forceinline__ float hip_sigmoid(float x) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     // Krater: the card's own exp2 and reciprocal (an ulp each) for some twenty instructions that round the last bit right
     return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
 #else
@@ -1335,7 +1336,7 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
 // Krater (RX 7900 XTX): two E4M3 codes to two F16 values, exact (subnormals included), in four ALU instructions.  The
 // 256-entry table in the block's shared memory this replaces was the larger part of the down and up kernels' time.
 __device__ __forceinline__ std::uint32_t kr_fp8x2_f16(std::uint32_t p, std::uint32_t sel) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v2s = short __attribute__((ext_vector_type(2)));
     using v2h = _Float16 __attribute__((ext_vector_type(2)));
     v2s a = __builtin_bit_cast(v2s, (std::uint32_t) __builtin_amdgcn_perm(0u, p, sel));
@@ -1364,7 +1365,7 @@ __device__ __forceinline__ void hip_down_wmma11_body(const std::uint16_t* xn,
                                      float* lo_part,
                                      float* inject_out,
                                      int T, int bx, int by) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(BASALT_HIP_KR)
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32   = float __attribute__((ext_vector_type(8)));
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
@@ -1406,7 +1407,7 @@ __device__ __forceinline__ void hip_down_wmma11_body(const std::uint16_t* xn,
                 xp[1] = make_uint4(0u, 0u, 0u, 0u);
             }
             __builtin_memcpy(&vb, xp, 32);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
+            acc = basalt::gpu::kr_wmma_f16(va, vb, acc);
         }
         asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
         if (l_row < nt) {
@@ -1496,7 +1497,7 @@ __device__ __forceinline__ void hip_up_wmma11_body(const std::uint16_t* xn,
                                 float* mixed_out,
                                 HipQ81Block* xq_out,
                                 int T, int bx, int by) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(BASALT_HIP_KR)
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32  = float __attribute__((ext_vector_type(8)));
     constexpr int COLS = 16;
@@ -1550,7 +1551,7 @@ __device__ __forceinline__ void hip_up_wmma11_body(const std::uint16_t* xn,
             lp[1] = make_uint4(0u, 0u, 0u, 0u);
         }
         __builtin_memcpy(&vb, lp, 32);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
+        acc = basalt::gpu::kr_wmma_f16(va, vb, acc);
     }
     asm volatile("" : : "v"(acc[0]));   // KRATER: the matrix instruction stays in front of the branch, whose lanes alone would feed it wrong inputs
     if (kh == 1 && l_row < nt) {
@@ -1765,7 +1766,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     (void) cudaGetLastError();
     const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
     static const int kr_min_t = [] { const char* e = std::getenv("BASALT_KRATER_HC"); return e == nullptr ? 1 : std::atoi(e); }();
-    if (sc.is_gfx11 && kr_min_t > 0 && a.T >= kr_min_t && a.T <= 8) {
+    if (basalt::gpu::kr_card("hc") && kr_min_t > 0 && a.T >= kr_min_t && a.T <= 8) {
         const int n_down = (kHipRank / 16) * kHipDownKSplitGfx11 + (a.w_inject != nullptr ? kHipStreams : 0);
         const auto go = [&](auto kernel) {
             kernel<<<dim3((unsigned) (kHipStreams * a.T + n_down + kHipWidth / 16)), dim3(256u), 0, stream>>>(

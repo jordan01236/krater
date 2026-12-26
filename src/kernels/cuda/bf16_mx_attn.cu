@@ -28,7 +28,7 @@ __global__ void tiles_kernel(const uint16_t* __restrict__ x, int n, int width, i
     }
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v16b = basalt::gpu::wmma_v16bf16;
 using v8f = basalt::gpu::wmma_v8f32;
 using v4u = unsigned __attribute__((ext_vector_type(4), aligned(4)));
@@ -56,7 +56,7 @@ template <int HT, int G>
 __global__ void __launch_bounds__(kWaves * 32) bf16_mx_attn_kernel(const uint16_t* __restrict__ qt, const uint16_t* __restrict__ kt,
                                                                   const uint16_t* __restrict__ vt, int n, int heads, float scale,
                                                                   uint16_t* __restrict__ out) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31, r = lane & 15, half = lane >> 4;
     const int tile = (int) blockIdx.x * kWaves + wave, h = blockIdx.y, chunks = (n + kT - 1) / kT;
     if (tile >= chunks) return;
@@ -112,8 +112,8 @@ __global__ void __launch_bounds__(kWaves * 32) bf16_mx_attn_kernel(const uint16_
 #pragma unroll
             for (int i = 0; i < G; ++i) {
                 const int t = t0 + i;
-                if (t < HT) s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(cur[i], q[t], s);
-                else o[t - HT] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(cur[i], p, o[t - HT]);
+                if (t < HT) s = basalt::gpu::kr_wmma_bf16(cur[i], q[t], s);
+                else o[t - HT] = basalt::gpu::kr_wmma_bf16(cur[i], p, o[t - HT]);
             }
 #pragma unroll
             for (int i = 0; i < G; ++i) cur[i] = nxt[i];

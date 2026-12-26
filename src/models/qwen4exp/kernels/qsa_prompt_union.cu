@@ -8,6 +8,7 @@
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
 // NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less) takes NInfer's split-D kernel instead,
 // per query.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
@@ -2275,7 +2276,7 @@ static bool qsa_union_is_gfx11() {
         int dev = 0;
         (void) cudaGetDevice(&dev);
         cudaDeviceProp prop{};
-        return !(e != nullptr && std::atoi(e) == 0) && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 11;
+        return !(e != nullptr && std::atoi(e) == 0) && basalt::gpu::kr_card("nv4");
     }();
     return on;
 #else

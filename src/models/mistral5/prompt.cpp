@@ -398,6 +398,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         fit_ = rows_;
         own = work_bytes(rows_) - savings() + kMargin;
     }
+    if (!fixed && most > 0 && tier->peers().empty()) {   // a small card: a layer's copied experts in kParts parts, one layer of staging and not two
+        size_t free_b = 0, total_b = 0;
+        static const char* ring = std::getenv("BASALT_KRATER_RING");   // measuring: 2 = two whole layers
+        if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && (ring ? std::atoi(ring) > 2 : 2 * (uint64_t) most * slot > total_b / 8)) parts = ring_n_ = kParts;
+    }
     const auto stage_room = [&] { return (uint64_t) ring_n_ * (uint64_t) ((most + parts - 1) / parts) * slot; };
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 && tier->partial_lend() ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
@@ -414,7 +419,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(short_b);
+        // lend() is asked for the whole room, not for what is short: it counts what the card has free already. Past the block on
+        // loan it closes that block too, so the buffers then come from fresh memory.
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
+        if (lent) loan = nullptr, loan_b = 0;
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             extra = 0;
             round = -1;
@@ -445,7 +453,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
+        const uint64_t need = tier->free_floor() + own + stage_room();
         const uint64_t spare = free_b > need ? free_b - need : 0;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
@@ -455,6 +463,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bufs_.left = loan_b & ~size_t(4095);   // carved from the end: every buffer aligned
     stage_n_ = (most + parts - 1) / parts;
     stage_block_ = fixed ? kStageBlock : ring_n_ * stage_n_;
+    if (std::getenv("BASALT_KRATER_TIME"))
+        basalt::log::info("basalt mistral5", "ROOM chunks of %d rows, %d a pass, %d buffers of %d experts, work %llu MiB, staging %llu MiB", rows_, pass, ring_n_, stage_n_,
+                          (unsigned long long) (own >> 20), (unsigned long long) (stage_room() >> 20));
     if (core::KraterTime::get().crumbs_on()) budget_watch.start();
     say_room("before");
     const cudaError_t status = alloc_all();

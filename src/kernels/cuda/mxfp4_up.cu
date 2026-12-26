@@ -15,7 +15,7 @@ namespace {
 
 constexpr int kR = 16, kWavesU = 2, CT_MAX = 4;
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v4ua = unsigned __attribute__((ext_vector_type(4), aligned(1)));
 using gv4a = const __attribute__((address_space(1))) v4ua;
 using gu8 = const __attribute__((address_space(1))) uint8_t;
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(kWavesU * 32) mxfp4_up_relu2_kernel(const unsi
                                                                       const int32_t* __restrict__ ent_tok, const uint8_t* __restrict__ xq,
                                                                       size_t up_off, int nb, int64_t hq_row, float cap,
                                                                       uint8_t* __restrict__ hq) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float part[kWavesU][CT_MAX][16];
@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(kWavesU * 32) mxfp4_up_relu2_kernel(const unsi
 bool mxfp4_up_relu2_fits(int64_t rows, int64_t cols) {
 #if defined(BASALT_BACKEND_HIP)
     static const bool on = std::getenv("BASALT_KRATER_UP") == nullptr;   // measuring: the generic kernel and its activation
-    return on && rows > 0 && rows % 32 == 0 && cols > 0 && cols % 32 == 0 && cols <= 1024 && basalt::gpu::has_gfx11_wmma();
+    return on && rows > 0 && rows % 32 == 0 && cols > 0 && cols % 32 == 0 && cols <= 1024 && basalt::gpu::kr_card("up");
 #else
     return false;
 #endif

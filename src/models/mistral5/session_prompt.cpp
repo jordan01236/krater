@@ -11,6 +11,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <chrono>
@@ -129,6 +130,26 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->hold(false);
         err = e.what();
         return false;
+    }
+    if (static const bool sums = std::getenv("BASALT_KRATER_SUMS") != nullptr; sums) {   // measuring: what the pass left behind for the windows
+        const auto scan = [&](const char* what, int i, const float* at, size_t n) {
+            std::vector<uint32_t> v(n);
+            cudaStreamSynchronize(stream_);
+            cudaMemcpy(v.data(), at, n * 4, cudaMemcpyDeviceToHost);
+            size_t bad = 0;
+            float most = 0.f;
+            for (const uint32_t u : v) {
+                float f;
+                std::memcpy(&f, &u, 4);
+                if ((u & 0x7f800000u) == 0x7f800000u) ++bad;
+                else most = std::max(most, std::fabs(f));
+            }
+            basalt::log::info("basalt mistral5", "SUM %s %d of %d rows at %lld: not finite %zu of %zu, largest %g", what, i, rows, (long long) pos0, bad, n, (double) most);
+        };
+        const size_t sf = (size_t) g_.gdp.heads * kGdpV * kGdpK, cf = (size_t) (g_.gdp.conv - 1) * g_.gdp.conv_cols();
+        for (const BlockWeights& b : m_.blocks())
+            if (b.b.kind == Kind::Gdp) scan("state", b.state, gs_ + (size_t) b.state * sf, sf), scan("conv", b.state, gconv_ + (size_t) b.state * cf, cf);
+        scan("last", 0, prompt_->work().hn, (size_t) std::min(rows, prompt_->chunk_rows()) * E);
     }
     win_pos_ = pos0 + rows;
     win_rows_ = 0;

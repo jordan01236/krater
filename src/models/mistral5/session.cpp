@@ -1,5 +1,6 @@
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
+#include "basalt/core/krater_time.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/small_copy.hpp"
@@ -460,7 +461,15 @@ bool Session::settle(int64_t pos, std::string& err) {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     else
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
+    const auto look = [&](const char* what, const float* v, int64_t k) {   // measuring (BASALT_KRATER_SUMS)
+        static const bool on = std::getenv("BASALT_KRATER_SUMS") != nullptr;
+        auto& z = basalt::core::KraterTime::get();
+        if (on && z.crumbs_on()) basalt::kernels::note_nan(v, k, z.nan_word(), z.nan_place(std::string(what) + " of " + std::to_string(n) + "/" + std::to_string(win_rows_)), stream_);
+    };
+    look("settle: window state", gs_win_, (int64_t) gs_floats_);
+    look("settle: state", gs_, (int64_t) gs_floats_);
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    look("settle: conv", gconv_, (int64_t) g_.gdp_layers() * (gs.conv - 1) * cc);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

@@ -25,7 +25,7 @@ struct KrShared {
 };
 
 __device__ __forceinline__ uint4 kr_load16(const void* p) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
     return make_uint4(v[0], v[1], v[2], v[3]);
@@ -101,7 +101,7 @@ __device__ __forceinline__ float kr_fp4_scale(uint32_t x) {
 // LATE (windows from five tokens on): a pass's weights are decoded when the pass before is summed, which saves registers.
 template<int STEP, int N, bool LATE>
 __device__ __forceinline__ void kr_row(const uint8_t* row, const uint8_t* const (&x)[N], int t, float (&s)[N]) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
     using g_v2u32 = __attribute__((address_space(1))) v2u32_a4;   // the row's address comes out of a table: said to be global
     using g_u32 = __attribute__((address_space(1))) uint32_t;
@@ -153,7 +153,7 @@ __device__ __forceinline__ void kr_row(const uint8_t* row, const uint8_t* const 
 #endif
 }
 __device__ __forceinline__ int kr_uniform(int v) {   // the same in every lane: into a scalar register
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     return __builtin_amdgcn_readfirstlane(v);
 #else
     return v;
@@ -324,7 +324,7 @@ bool kr_gfx11() {   // BASALT_HIP_GFX11 is set in the device pass only
     static const bool on = [] {
         int dev = 0;
         cudaDeviceProp prop{};
-        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 11;
+        return basalt::gpu::kr_card("moe");
     }();
     return on;
 }

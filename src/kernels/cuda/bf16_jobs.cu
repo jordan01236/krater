@@ -13,7 +13,7 @@ namespace {
 
 constexpr int kPR = 4, kPW = 4, kPT = 4;   // rows of the weights and waves a group, tokens a launch column
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 template <int XMASK>
 __device__ __forceinline__ float lane_xor(float v) {
     const int b = (int) __float_as_uint(v);
@@ -29,7 +29,7 @@ struct JobSet {
 /// N4: float4 a lane (K = 512 N4)
 template <int N4>
 __global__ void __launch_bounds__(kPW * 32) bf16_jobs_kernel(JobSet js, int rows) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int K = 512 * N4;
     __shared__ float part[kPW][16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, bx = (int) blockIdx.x;
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(kPW * 32) bf16_jobs_kernel(JobSet js, int rows
 bool bf16_jobs_product(const Bf16Job* jobs, int n_jobs, int64_t K, int rows, void* stream) {
 #if defined(BASALT_BACKEND_HIP)
     static const bool on = std::getenv("BASALT_KRATER_PAIR") == nullptr;   // measuring: a launch each
-    if (!on || !basalt::gpu::has_gfx11_wmma() || rows <= 0 || rows > 16 || n_jobs < 1 || n_jobs > kBf16Jobs || (K != 3072 && K != 2048)) return false;
+    if (!on || !basalt::gpu::kr_card("jobs") || rows <= 0 || rows > 16 || n_jobs < 1 || n_jobs > kBf16Jobs || (K != 3072 && K != 2048)) return false;
     JobSet js;
     int blocks = 0;
     for (int i = 0; i < kBf16Jobs; ++i) {

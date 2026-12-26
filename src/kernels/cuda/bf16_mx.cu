@@ -16,7 +16,7 @@ namespace {
 
 constexpr int kWavesB = 8;
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 using v16b = basalt::gpu::wmma_v16bf16;
 using v8f = basalt::gpu::wmma_v8f32;
 using v4u = unsigned __attribute__((ext_vector_type(4), aligned(4)));
@@ -37,7 +37,7 @@ template <int NT, int NW, int BX, bool LO>
 __global__ void __launch_bounds__(kWavesB * 32) bf16_mx_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ xl,
                                                              const uint16_t* __restrict__ w, float* __restrict__ y, int rows,
                                                              int n_out, int K, int64_t ld, int add) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     constexpr int BW = kWavesB / BX;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31, r = lane & 15, half = lane >> 4;
     const int t0 = (int) (blockIdx.y * BX + wave / BW) * NT * 16, n0 = (int) (blockIdx.x * BW + wave % BW) * NW * 16;
@@ -70,8 +70,8 @@ __global__ void __launch_bounds__(kWavesB * 32) bf16_mx_kernel(const uint16_t* _
         for (int i = 0; i < NT; ++i)
 #pragma unroll
             for (int j = 0; j < NW; ++j) {
-                acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], acc[i][j]);
-                if constexpr (LO) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l[i], b[j], acc[i][j]);
+                acc[i][j] = basalt::gpu::kr_wmma_bf16(a[i], b[j], acc[i][j]);
+                if constexpr (LO) acc[i][j] = basalt::gpu::kr_wmma_bf16(l[i], b[j], acc[i][j]);
             }
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
@@ -107,7 +107,7 @@ void launch(const uint16_t* w, int n_out, int K, const uint16_t* x, const uint16
 bool bf16_mx_here() {
 #if defined(BASALT_BACKEND_HIP)
     static const bool on = std::getenv("BASALT_KRATER_ROCBLAS") == nullptr;   // measuring: the library's product instead
-    return on && basalt::gpu::has_gfx11_wmma();
+    return on && basalt::gpu::kr_card("bf16mx");
 #else
     return false;
 #endif

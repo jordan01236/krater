@@ -386,7 +386,7 @@ template <int AT>
 __global__ void __launch_bounds__(kWmWarps * 32, 4) idx_scores_wmma_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(BASALT_HIP_KR)
     using wmma_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using wmma_v8f32 = float __attribute__((ext_vector_type(8)));
     constexpr int R = AT * 4;
@@ -454,7 +454,7 @@ __global__ void __launch_bounds__(kWmWarps * 32, 4) idx_scores_wmma_kernel(
                 const uint4 av[2] = {sa[at * 16 + ac][(2 * k) ^ ac], sa[at * 16 + ac][(2 * k + 1) ^ ac]};
                 wmma_v16f16 a;
                 __builtin_memcpy(&a, av, 32);
-                acc[at] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[at]);
+                acc[at] = basalt::gpu::kr_wmma_f16(a, b, acc[at]);
                 if (at & 1) __builtin_amdgcn_sched_barrier(0);   // keeps the LDS loads beside their products: no spilled registers
             }
             __builtin_amdgcn_sched_barrier(0);
@@ -752,7 +752,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
 #if defined(__HIPCC__)
-    if (basalt::gpu::has_gfx11_wmma()) {
+    if (basalt::gpu::kr_card("idx")) {
         const auto go = [&](auto kernel, int per) {
             bk::launch_pdl(kernel, dim3((unsigned) ((max_keys + kWmKeys - 1) / kWmKeys), (unsigned) ((rows + per - 1) / per)),
                            dim3(kWmWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld);

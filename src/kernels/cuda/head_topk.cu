@@ -4,6 +4,7 @@
 // (fp8_mma_linear_topk_kernel and its schedules), src/ops/linear/topk/merge.cu, src/ops/linear/topk/workspace.h and the
 // score/id order keys of src/ops/common/cuda/reduce.cuh. The head here is the pack's int8 rows with FP32 row scales in
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/i8p_screen.cuh"
@@ -787,7 +788,7 @@ bool draft_screen(int64_t rows, int columns) {
         int dev = 0;
         hipDeviceProp_t prop{};
         return (e == nullptr || std::atoi(e) != 0) && hipGetDevice(&dev) == hipSuccess &&
-               hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+               basalt::gpu::kr_card("draft");
     }();
     return on && columns <= kDraftCols && rows >= 16384 && rows < (1 << 24);
 #else

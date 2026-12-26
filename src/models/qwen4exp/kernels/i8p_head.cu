@@ -3,6 +3,7 @@
 // A warp takes a row at a time, lane L its blocks L and L + 32 (the planes' bytes of a row read in coalesced runs), the
 // next row loaded while this one is computed.  The window's activations sit in shared memory per block half, so the
 // lanes' 16-byte reads are contiguous.
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p_screen.cuh"
@@ -123,7 +124,7 @@ void grids(int& screen, int& rows, bool& is_gfx12) {
             int g12 = 0;
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
             hipDeviceProp_t prop{};
-            if (hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess && basalt::gpu::kr_gfx_major() == 12 && !basalt::gpu::kr_card("screen"))
                 g12 = 1;
 #endif
             g[dev][2] = g12;

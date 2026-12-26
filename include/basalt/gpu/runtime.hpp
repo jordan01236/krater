@@ -46,6 +46,10 @@ inline constexpr const char* kBackendName = "CUDA";
 #define BASALT_HIP_GFX12 1
 #endif
 #endif
+// Krater's own kernels, written for gfx11's matrix units and dual issue: gfx12 runs them through kr_wmma_* below.
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
+#define BASALT_HIP_KR 1
+#endif
 #endif
 
 
@@ -503,13 +507,67 @@ __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) 
     return r;
 }
 
+// ---- The 16x16x16 matrix products with gfx11's operands and result, on either generation --------------------------
+// gfx11 (wave32): A and B hold a row's 16 values (8 registers; 4 for int8) in lanes 0..15, the same again in 16..31; the
+// result's register k holds rows 2 k (lanes 0..15) and 2 k + 1 (16..31).  gfx12: lanes 0..15 hold a row's first 8 values and
+// 16..31 the last 8 (4 registers; 2 for int8), and register k of the result rows k and k + 8.  So on gfx12 a lane keeps its
+// half of each operand, and lane i brings A's row 2 (i & 7) + (i >> 3): the product then lies as gfx11's.
+#if defined(BASALT_HIP_KR)
+namespace basalt::gpu {
+#if defined(BASALT_HIP_GFX12)
+template <class Half, int N, bool ROWS, class V>
+__device__ __forceinline__ Half kr_half_operand(const V& v) {
+    using u32n = uint32_t __attribute__((ext_vector_type(2 * N)));
+    using u32h = uint32_t __attribute__((ext_vector_type(N)));
+    const u32n u = __builtin_bit_cast(u32n, v);
+    const bool hi = __builtin_amdgcn_mbcnt_lo(~0u, 0u) >= 16u;
+    u32h o;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        uint32_t x = hi ? u[N + i] : u[i];
+        if constexpr (ROWS) x = __builtin_amdgcn_permlane16(x, x, 0xECA86420u, 0xFDB97531u, true, false);
+        o[i] = x;
+    }
+    return __builtin_bit_cast(Half, o);
+}
+#endif
+template <class V, class Acc>
+__device__ __forceinline__ Acc kr_wmma_f16(const V& a, const V& b, const Acc& c) {
+#if defined(BASALT_HIP_GFX12)
+    using h = _Float16 __attribute__((ext_vector_type(8)));
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr_half_operand<h, 4, true>(a), kr_half_operand<h, 4, false>(b), c);
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+}
+template <class V, class Acc>
+__device__ __forceinline__ Acc kr_wmma_bf16(const V& a, const V& b, const Acc& c) {
+#if defined(BASALT_HIP_GFX12)
+    using h = __bf16 __attribute__((ext_vector_type(8)));
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kr_half_operand<h, 4, true>(a), kr_half_operand<h, 4, false>(b), c);
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#endif
+}
+template <class V, class Acc>
+__device__ __forceinline__ Acc kr_wmma_i8(const V& a, const V& b, const Acc& c) {
+#if defined(BASALT_HIP_GFX12)
+    using h = int __attribute__((ext_vector_type(2)));
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, kr_half_operand<h, 2, true>(a), true, kr_half_operand<h, 2, false>(b), c, false);
+#else
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#endif
+}
+}  // namespace basalt::gpu
+#endif
+
 // ROCm HIP's *_sync warp primitives require a 64-bit mask (uint64_t), whereas CUDA code passes 32-bit 0xFFFFFFFFu.
 // Promote any integer mask to uint64_t so all Wave32 kernels work unchanged.
 namespace basalt_hip_warp {
 // Krater (gfx11): HIP sends every shuffle through the LDS unit (ds_bpermute_b32).  A xor shuffle whose distance is known
 // at compile time is a DPP move inside the ALU: row_xmask within 16 lanes, permlanex16 across them.  The same values, an
 // inactive source lane reads as 0 in both.
-#if defined(BASALT_HIP_GFX11) && !defined(BASALT_HIP_BPERMUTE)
+#if defined(BASALT_HIP_KR) && !defined(BASALT_HIP_BPERMUTE)
 __device__ __forceinline__ uint32_t kr_xor_dpp(uint32_t v, int m) {
     switch (m) {
 #define KR_X(M) case M: return __builtin_amdgcn_update_dpp(0u, v, 0x160 + M, 0xf, 0xf, true);

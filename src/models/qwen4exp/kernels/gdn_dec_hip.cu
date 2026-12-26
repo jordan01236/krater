@@ -28,7 +28,7 @@ static constexpr int kStateDim = 128;
 __device__ unsigned g_gdn_key_done[64];
 
 __device__ __forceinline__ float sigmoid_of(float x) {   // Krater: an ulp's reciprocal, not the division's eleven instructions
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
 #else
     return 1.0f / (1.0f + __expf(-x));

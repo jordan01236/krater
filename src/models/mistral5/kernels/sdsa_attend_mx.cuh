@@ -16,7 +16,7 @@
 namespace basalt::models::mistral5 {
 namespace {
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
 namespace mx11 {
 using v16h = basalt::gpu::wmma_v16f16;
 using v16b = basalt::gpu::wmma_v16bf16;
@@ -46,8 +46,8 @@ __device__ __forceinline__ uint32_t pairx2(float lo, float hi) {
 }
 template <bool BF, class V>
 __device__ __forceinline__ v8f product(const V& a, const V& b, const v8f& c) {
-    if constexpr (BF) return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-    else return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    if constexpr (BF) return basalt::gpu::kr_wmma_bf16(a, b, c);
+    else return basalt::gpu::kr_wmma_f16(a, b, c);
 }
 __device__ __forceinline__ uint32_t other_half(uint32_t v) {   // the lane 16 away
     return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
@@ -68,7 +68,7 @@ __global__ void __launch_bounds__(PAIRS * 64) attend_mx_kernel(const float* __re
                                                              const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks,
                                                              Part* __restrict__ parts, float* __restrict__ outs,
                                                              float* __restrict__ out, int r0) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using namespace mx11;
     constexpr int D = kSdsaHeadDim, H = 16;
     constexpr bool BF = F == KvFmt::Bf16;
@@ -305,7 +305,7 @@ inline bool attend_mx(KvFmt fmt, int heads) {
 #if defined(BASALT_BACKEND_HIP)
     static const bool on = [] {
         const char* e = std::getenv("BASALT_KRATER_ATTN");
-        return !(e && *e == '0') && basalt::gpu::has_gfx11_wmma();
+        return !(e && *e == '0') && basalt::gpu::kr_card("sdsa");
     }();
     return on && fmt != KvFmt::Int8 && heads == 16;
 #else

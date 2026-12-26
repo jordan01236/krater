@@ -66,11 +66,13 @@ public:
     /// The host word for the first number that is not finite (basalt::kernels::note_nan) and the value that names its place.
     uint32_t* nan_word() { return word_ + 2; }
     uint32_t nan_place(const std::string& name) {
+        const auto at = std::find(places_.begin(), places_.end(), name);   // a replayed graph keeps the number it was captured with
+        if (at != places_.end()) return (uint32_t) (at - places_.begin()) + 1;
         places_.push_back(name);
         return (uint32_t) places_.size();
     }
     std::string first_nan() const { return word_ != nullptr && word_[2] && word_[2] <= places_.size() ? places_[word_[2] - 1] : ""; }
-    void nan_clear() { places_.clear(); if (word_ != nullptr) word_[2] = 0; }
+    void nan_clear() { if (word_ != nullptr) word_[2] = 0; }
     std::string last_crumb() const {
         if (word_ == nullptr || names_.empty()) return "";
         const uint32_t k = *(const volatile uint32_t*) word_;

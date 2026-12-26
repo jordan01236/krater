@@ -145,6 +145,13 @@ float* Session::gdp_ab(const Work& w, const BlockWeights& b, bool window, int64_
     return window && segs_.empty() ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
 }
 
+// Measuring (BASALT_KRATER_SUMS): the first number of a layer's own stages that is not finite.
+static void look_in(const char* what, int state, const float* v, int64_t n, cudaStream_t st) {
+    static const bool on = std::getenv("BASALT_KRATER_SUMS") != nullptr;
+    auto& z = basalt::core::KraterTime::get();
+    if (on && z.crumbs_on()) bk::note_nan(v, n, z.nan_word(), z.nan_place("state " + std::to_string(state) + " " + what), st);
+}
+
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool ab_done) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
@@ -160,6 +167,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     STAGE("gdp down");
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+    look_in("gdp proj", b.state, w.proj, (int64_t) rows * P, stream_);
+    look_in("gdp ab", b.state, ab, (int64_t) rows * lab, stream_);
+    look_in("gdp kept state", b.state, st, (int64_t) sf, stream_);
+    look_in("gdp kept conv", b.state, cst, (s.conv - 1) * cc, stream_);
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
@@ -173,7 +184,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            look_in("gdp conv", b.state, conv, (int64_t) rows * cc, stream_);
+            look_in("gdp ab after prep", b.state, ab, (int64_t) rows * abw, stream_);
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            look_in("gdp scan", b.state, gs_win_ + (size_t) b.state * sf, (int64_t) sf, stream_);
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -184,6 +198,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         STAGE("gdp scan");
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
+    look_in("gdp gate", b.state, w.gn, (int64_t) rows * b.gdp.out.K, stream_);
     STAGE("gdp gate");
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
     STAGE("gdp out");
@@ -415,7 +430,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     };
     auto& kz = basalt::core::KraterTime::get();
     const auto look = [&](const char* what, const float* v, int64_t n) {   // the first prompts: where a number stops being finite
-        if (!prompt_rows(rows) || !kz.crumbs_on()) return;
+        static const bool windows = std::getenv("BASALT_KRATER_SUMS") != nullptr;   // measuring: the windows' rows too
+        if (!(prompt_rows(rows) || windows) || !kz.crumbs_on()) return;
         static const char* kinds[] = {"gdp", "sdsa", "mlp"};
         const Kind k = blocks[bi].b.kind;
         bk::note_nan(v, n, kz.nan_word(), kz.nan_place("block " + std::to_string(bi) + " (" + kinds[k == Kind::Gdp ? 0 : k == Kind::Sdsa ? 1 : 2] + ") " + what), stream_);
@@ -433,7 +449,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 look("mlp", w.upd, (int64_t) rows * E);
                 STAGE("mlp");
             } else {
+                look("input", w.xf, (int64_t) rows * E);
                 mlp_window(w, b.up, b.down, w.xf, rows, w.upd, xq != nullptr);
+                look("mlp", w.upd, (int64_t) rows * E);
                 STAGE("F mlp");
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
@@ -459,7 +477,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 } else {
                     small = {w.xa, b.sdsa.idx_kw.w, w.kw, b.sdsa.idx_kw.rows, b.sdsa.idx_kw.rows};
                 }
+                look("router input", w.xr, (int64_t) rows * E);
+                look("mixer input", w.xa, (int64_t) rows * E);
                 const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true, small.n ? &small : nullptr);
+                look("latent", w.lat, (int64_t) rows * g_.n_latent);
                 small_done = small.n != 0;
                 STAGE("F route+bell");
                 if (!basalt::gpu::stream_forks_pay()) {
@@ -506,6 +527,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
             moe_finish(w, b.moe, rows, true, w.routed, warm);
             STAGE("F merge (CPU)");
+            look("expert rows", w.ex_rows, (int64_t) rows * g_.n_used * g_.n_latent);
+            look("experts", w.routed, (int64_t) rows * E);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

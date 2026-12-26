@@ -269,7 +269,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
     // the rows' bytes arrive during the previous kernel's tail
     const int npairs = n_in / 2;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     __shared__ float partials[R][NT][32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
@@ -537,7 +537,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
     const int sms = sm_count();
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= 3 * sms ? 1 : n_out <= 6 * sms ? 2 : 4;
 #else
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;

@@ -45,7 +45,7 @@ __global__ void __launch_bounds__(256) dq_quant_kernel(const uint16_t* __restric
 // W waves a block, each 128 columns of every W * 128: sixteen for the wide matrices, whose blocks are few
 template <int T, int K, int W>
 __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x, Segs segs, int t_cnt) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
     using v4u16 = uint16_t __attribute__((ext_vector_type(4)));
@@ -90,8 +90,8 @@ __global__ void __launch_bounds__(W * 32) dq_kernel(const int8_t* __restrict__ x
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-                d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ii][2 * c], true, b[2 * c], d, false);
-                d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ii][2 * c + 1], true, b[2 * c + 1], d, false);
+                d = basalt::gpu::kr_wmma_i8(a[ii][2 * c], b[2 * c], d);
+                d = basalt::gpu::kr_wmma_i8(a[ii][2 * c + 1], b[2 * c + 1], d);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[e] = fmaf(s[c], (float) d[e], acc[e]);
             }
@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(256) dq4_pack_kernel(const int8_t* __restrict_
 
 template <int T, int K, int W>
 __global__ void __launch_bounds__(W * 32) dq4_kernel(const int8_t* __restrict__ x, Segs segs, int t_cnt) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_KR)
     using v4i32 = int __attribute__((ext_vector_type(4)));
     using v8i32 = int __attribute__((ext_vector_type(8)));
     using v4u16 = uint16_t __attribute__((ext_vector_type(4)));
@@ -201,8 +201,8 @@ __global__ void __launch_bounds__(W * 32) dq4_kernel(const int8_t* __restrict__ 
         for (int c = 0; c < 4; ++c) {
             const v4i32 lo = (a[i & 1][c] << 4) & (int) 0xf0f0f0f0, hi = a[i & 1][c] & (int) 0xf0f0f0f0;
             v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
-            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, lo, true, b[2 * c], d, false);
-            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, hi, true, b[2 * c + 1], d, false);
+            d = basalt::gpu::kr_wmma_i8(lo, b[2 * c], d);
+            d = basalt::gpu::kr_wmma_i8(hi, b[2 * c + 1], d);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const _Float16 sw = as[i & 1][c][e];
