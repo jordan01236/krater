@@ -36,6 +36,11 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream);
 
+/// out[tok[i]] += sum over j in [start[i], start[i + 1]) of w[pair[j]] * rows[row[j]], for i < n_tok: a launch's rows join the
+/// sum of the tokens they belong to. Each token appears once in `tok`.
+void add_weighted_rows(const float* rows, const float* w, const int32_t* tok, const int32_t* start, const int32_t* row,
+                       const int32_t* pair, int n_tok, int n, float* out, void* stream);
+
 /// dst[r][c] = fp16(x[tok[r]][c]) for r < rows, c < n (row-major FP16 bits for STQ/EXL3 prefill GEMM).
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 

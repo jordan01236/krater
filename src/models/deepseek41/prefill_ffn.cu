@@ -31,6 +31,16 @@ __global__ void k_swiglu_split(const float* gu, float* h, int64_t n, int n_ff, f
     else h[i] = g / (1.f + __expf(-g)) * u;
 }
 
+__global__ void k_add_rows(const float* __restrict__ rows, const float* __restrict__ w, const int32_t* __restrict__ tok,
+                                const int32_t* __restrict__ start, const int32_t* __restrict__ row,
+                                const int32_t* __restrict__ pair, int n, float* __restrict__ out) {
+    const int c = blockIdx.x * 256 + threadIdx.x, i = blockIdx.y;
+    if (c >= n) return;
+    float sum = 0.f;
+    for (int j = start[i]; j < start[i + 1]; ++j) sum += w[pair[j]] * rows[(size_t) row[j] * n + c];
+    out[(size_t) tok[i] * n + c] += sum;
+}
+
 __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float* w, int n_rows, int n, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -65,6 +75,12 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 }
 
 }  // namespace
+
+void add_weighted_rows(const float* rows, const float* w, const int32_t* tok, const int32_t* start, const int32_t* row,
+                       const int32_t* pair, int n_tok, int n, float* out, void* stream) {
+    if (n_tok <= 0) return;
+    k_add_rows<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, tok, start, row, pair, n, out);
+}
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream) {

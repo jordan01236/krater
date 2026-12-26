@@ -8,6 +8,8 @@
 // the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
 // matvec over columns of up to eight tokens.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
@@ -132,6 +134,10 @@ public:
             if (b.copied) cudaEventDestroy(b.copied);
             if (b.done) cudaEventDestroy(b.done);
         }
+        for (Stage& b : extra_) {
+            if (b.copied) cudaEventDestroy(b.copied);
+            if (b.done) cudaEventDestroy(b.done);
+        }
         for (int i = 0; i < 2; ++i)
             if (h_done_[i]) cudaEventDestroy(h_done_[i]);
         if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
@@ -180,7 +186,10 @@ public:
                   dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd));
         const size_t gu_bytes = R * 2 * ff * 4;
         ok = ok && dev(gu_, gu_bytes);
-        ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+        summed_ = guided();
+        csr_words_ = 4 * E + 2 * bnd_cap;
+        ok = ok && (!summed_ || (dev(csr_, csr_words_ * 4) && pin(h_csr_[0], csr_words_ * 4) && pin(h_csr_[1], csr_words_ * 4)));
+        ok = ok && dev(ident_, E * 4) && dev(rows_, (summed_ ? R : E) * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
              dev(bnd_all_, bnd_cap * 4);
         if (has_stq_) {
             stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
@@ -1178,15 +1187,26 @@ private:
         if (ahead_ready_) return true;
         const size_t E = (size_t) cap_ * g_.n_used;
         if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-        for (Stage& b : dstage_) {
-            if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
-                (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
-                (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
-                (!b.h_w_gu && !pin(b.h_w_gu, kStageExperts * sizeof(void*))) ||
-                (!b.h_w_dn && !pin(b.h_w_dn, kStageExperts * sizeof(void*))) ||
-                (!b.copied && cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess) ||
-                (!b.done && cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess))
-                return false;
+        auto open = [&](Stage& b) {
+            return (b.blobs || dev(b.blobs, slot_ * kStageExperts)) && (b.w_gu || dev(b.w_gu, kStageExperts * sizeof(void*))) &&
+                   (b.w_dn || dev(b.w_dn, kStageExperts * sizeof(void*))) &&
+                   (b.h_w_gu || pin(b.h_w_gu, kStageExperts * sizeof(void*))) &&
+                   (b.h_w_dn || pin(b.h_w_dn, kStageExperts * sizeof(void*))) &&
+                   (b.copied || cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess) &&
+                   (b.done || cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess);
+        };
+        for (Stage& b : dstage_)
+            if (!open(b)) return false;
+        while (summed_ && n_extra_ < kExtraLanes) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            const uint64_t keep = std::max<uint64_t>(prefillp::kMargin, tier_->free_floor());
+            if (!core::device_memory(device_, free_b, total_b, why) || free_b < keep + slot_ * kStageExperts) break;
+            if (!open(extra_[n_extra_])) {
+                cudaGetLastError();
+                break;
+            }
+            ++n_extra_;
         }
         ahead_ready_ = true;
         return true;
@@ -1265,11 +1285,7 @@ private:
     // order the blobs get there; the row map puts them together. What the forecast is sure of is copied before the routing
     // is known; the file's experts are read by need, then by forecast (RingReader).
     bool guided() const {
-        static const bool on = [] {
-            const char* e = std::getenv("BASALT_KRATER_GUIDED");
-            return !e || std::atoi(e) != 0;
-        }();
-        return on && tier_ && !has_stq_ && m_.cards() == 1 && !tier_->peer() && !has_share();
+        return m_.prompt_guided() && tier_ && !has_stq_ && !tier_->peer() && !has_share();
     }
 
     struct Stage;
@@ -1291,8 +1307,10 @@ private:
         ring_ = host.ring;
         const bool wide = (int64_t) T * g_.n_used >= prefillp::ahead_pairs() && ahead_buffers();
         lanes_.clear();
-        if (wide) for (Stage& s : dstage_) lanes_.push_back(&s);
-        else for (Stage& s : stage_) lanes_.push_back(&s);
+        for (Stage& s : stage_) lanes_.push_back(&s);
+        if (wide)
+            for (Stage& s : dstage_) lanes_.push_back(&s);
+        for (int i = 0; wide && i < n_extra_; ++i) lanes_.push_back(&extra_[i]);
         lane_ = 0;
         const int NE = g_.n_expert;
         rr_.start(run_layers_, NE, host.ring_pieces, kReadThreads, [this, NE](int key, int slot) {
@@ -1535,8 +1553,40 @@ private:
 
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 && mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
         mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+        cudaMemsetAsync(out, 0, (size_t) T * g_.n_embd * 4, st);
         int64_t pos = 0;
-        size_t bnd_off = 0;
+        size_t bnd_off = 0, csr_off = 0;
+        // the launch's rows into the layer's sum: row i belongs to pair pairs[i]
+        std::vector<int32_t> count((size_t) T), pairs;
+        auto add_rows = [&] {
+            const int rows = (int) pairs.size();
+            std::fill(count.begin(), count.end(), 0);
+            for (int32_t p : pairs) ++count[(size_t) (p / K)];
+            int nt = 0;
+            for (int t = 0; t < T; ++t) nt += count[(size_t) t] > 0;
+            int32_t* const h = h_csr_[buf] + csr_off;
+            int32_t* const d = csr_ + csr_off;
+            int32_t *const tk = h, *const start = h + nt, *const row = start + nt + 1, *const pair = row + rows;
+            int at = 0, i = 0;
+            for (int t = 0; t < T; ++t) {
+                const int c = count[(size_t) t];
+                if (c == 0) continue;
+                tk[i] = t;
+                start[i++] = at;
+                count[(size_t) t] = at;
+                at += c;
+            }
+            start[nt] = at;
+            for (int r = 0; r < rows; ++r) {
+                const int j = count[(size_t) (pairs[(size_t) r] / K)]++;
+                row[j] = r;
+                pair[j] = pairs[(size_t) r];
+            }
+            const size_t words = (size_t) (2 * nt + 1 + 2 * rows);
+            cudaMemcpyAsync(d, h, words * 4, cudaMemcpyHostToDevice, st);
+            add_weighted_rows(rows_, w, d, d + nt, d + 2 * nt + 1, d + 2 * nt + 1 + rows, nt, g_.n_embd, out, st);
+            csr_off += words;
+        };
         // a staged group's products; an expert the routing did not pick has no rows and takes no tile
         auto run = [&](const Group& gr) {
             Stage& D = *gr.s;
@@ -1559,10 +1609,11 @@ private:
                 q1 = last + 1;
                 int32_t *const bnd_h = h_bnd_[buf] + bnd_off, *const bnd_d = bnd_all_ + bnd_off;
                 int32_t at = 0;
+                pairs.clear();
                 for (int q = q0; q < q1; ++q) {
                     bnd_h[q - q0] = at;
                     for (int32_t p : by[(size_t) gr.experts[(size_t) q]]) {
-                        map_h[(size_t) p] = (int32_t) (pos + at);
+                        pairs.push_back(p);
                         tok_h[pos + at++] = p / K;
                     }
                 }
@@ -1602,12 +1653,13 @@ private:
                 d.n = q1 - q0;
                 d.xq = xq2_;
                 d.bounds = bnd_d;
-                d.ids = ident_ + pos;
+                d.ids = ident_;
                 d.total_rows = rows;
                 d.max_rows = max_rows;
                 d.dst = rows_;
                 d.ld_dst = g_.n_embd;
                 ctx_.run(d, st);
+                add_rows();
                 pos += rows;
                 q0 = q1;
             }
@@ -1645,17 +1697,20 @@ private:
             if (!stage_group(l, ex, slot, gr, err)) return false;
             run(gr);
         }
+        share.cpu_at = 0;   // the launches' rows are summed already
         if (!finish_share(share, st, err)) return false;
-        cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
+        if (!share.pair.empty()) {
+            pairs = share.pair;
+            add_rows();
+        }
         cudaEventRecord(h_done_[buf], st);
-        weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
         if (tell_reader(true) && !stage_early(l + 1, err)) return false;
         if (l == run_layers_ - 1) {
             int64_t wanted = 0, right = 0, guesses = 0;
             rr_.counts(wanted, right, guesses);
             rr_.stop();
-            basalt::log::info("basalt deepseek41", "file experts of the chunk: %lld asked for, %lld read ahead of the asking, %lld guesses read",
-                              (long long) wanted, (long long) right, (long long) guesses);
+            basalt::log::info("basalt deepseek41", "file experts of the chunk: %lld asked for, %lld read ahead of the asking, %lld guesses read; %d lanes",
+                              (long long) wanted, (long long) right, (long long) guesses, (int) lanes_.size());
         }
         return true;
     }
@@ -1922,6 +1977,9 @@ private:
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;
     Stage dstage_[prefillp::kAheadSlots];
+    static constexpr int kExtraLanes = 4;
+    Stage extra_[kExtraLanes];                // lanes the free memory allows beside them: more copies overlap the attention
+    int n_extra_ = 0;
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;
@@ -1939,6 +1997,9 @@ private:
     std::deque<Group> early_;                 // groups of the next layer on their way before its routing
     std::vector<Stage*> lanes_;
     size_t lane_ = 0;
+    bool summed_ = false;                     // rows_ holds one launch's rows; csr_ says whose they are
+    int32_t *csr_ = nullptr, *h_csr_[2] = {nullptr, nullptr};
+    size_t csr_words_ = 0;
     float *fc_logits_ = nullptr, *fc_need_ = nullptr, *h_need_ = nullptr;
     cudaEvent_t fc_ev_ = nullptr;
     int fc_layers_ = 0, fc_from_ = 0;         // layers the last forecast covers, from the tier's layer after fc_from_

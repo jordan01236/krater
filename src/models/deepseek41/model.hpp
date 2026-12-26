@@ -95,6 +95,8 @@ public:
     /// `bytes` of the pack at `off` into `dst`, around the OS file cache where the file system allows it: a prompt reads
     /// tens of GB of experts once each, and through the cache every one of them pushes other pages out. Any thread.
     bool read_expert(uint8_t* dst, uint64_t bytes, uint64_t off) const;
+    /// Whether prompts read the experts they are forecast to need (prefill_ffn.cpp, the guided path): one card, no second one.
+    bool prompt_guided() const;
     bool reads_unbuffered() const { return direct_fd_ >= 0; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.

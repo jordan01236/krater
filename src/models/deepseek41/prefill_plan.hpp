@@ -31,7 +31,7 @@ constexpr int kRingPieces = kRing * 48;            // most experts the pinned ri
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 #if defined(BASALT_BACKEND_HIP)
-constexpr int kAheadSlots = 4;                     // ... on AMD cards, where the drive sets the pace: the memory buys twice the chunk on 16 GB
+constexpr int kAheadSlots = 2;                     // ... on AMD cards, beside the two launch buffers the guided path stages into as well
 #else
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 #endif
@@ -77,6 +77,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    bool summed = false;              // the experts' rows join the layer's sum launch by launch (the guided path): no chunk of them is held
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
@@ -86,7 +87,7 @@ inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
     // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
-                (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
+                (uint64_t) d.n_used * (d.summed ? 10 : n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            n * 36 / 32 + d.attn_token_bytes + d.engram_row_bytes;
 }
 
@@ -102,7 +103,7 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return q8 + (d.summed ? R * (uint64_t) d.n_embd * 4 : 0) + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
@@ -123,11 +124,14 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= ahead_pairs() ? ahead_bytes(d) : 0);
 }
 
-/// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
+/// The next smaller chunk to try: halves, and 12288 between 16384 and 8192 (whole kGridChunks all of them).
+inline int smaller_chunk(int c) { return c == 16384 ? 12288 : c == 12288 ? 8192 : c / 2; }
+
+/// The largest chunk a prompt of `tokens` can use (from `max_chunk` down, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
-    for (int c = max_chunk; c >= min_chunk; c /= 2) {
-        if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
+    for (int c = max_chunk; c >= min_chunk; c = smaller_chunk(c)) {
+        if (smaller_chunk(c) >= tokens && smaller_chunk(c) >= min_chunk) continue;   // the next one holds the prompt
         if (chunk_bytes(d, c, tokens) + margin <= free_bytes) {
             f.chunk = c;
             return f;
