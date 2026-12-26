@@ -6,7 +6,7 @@ if(NOT BASALT_BACKEND STREQUAL "HIP")
 endif()
 target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
-set(_museglimmer_kernel_cu_srcs src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu src/models/museglimmer/kernels/attn_g11.cu src/models/museglimmer/kernels/prompt_g11.cu
+set(_museglimmer_kernel_cu_srcs src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu src/models/museglimmer/kernels/attn_g11.cu src/models/museglimmer/kernels/prompt_g11.cu src/models/museglimmer/kernels/gg_dense.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/attn_prompt_g11.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_prompt.cu)
@@ -99,4 +99,7 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
   set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the GGUF block products against references a separate decoder computed (a file of cases; GPU)
+  add_executable(museglimmer_gg_dense_check tests/kernels/gg_dense_check.cpp)
+  target_link_libraries(museglimmer_gg_dense_check PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
 endif()

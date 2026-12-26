@@ -68,6 +68,12 @@ public:
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
+    /// The FP16 inputs' factors, for a decode window's products of GGUF blocks.
+    float f_attn(int l) const { return f_attn_[(size_t) l]; }
+    float f_ffn(int l) const { return f_ffn_[(size_t) l]; }
+    float f_down(int l) const { return f_down_[(size_t) l]; }
+    float f_head(bool drafter) const { return drafter ? f_draft_ : f_head_; }
+
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st);
@@ -80,6 +86,8 @@ private:
     /// Krater (gfx11): the products take FP16 activations (kernels/prompt_g11.cu), in buffers that are dead at the time.
     bool mx_ = false;
     std::vector<float> f_attn_, f_ffn_, f_down_;                // each layer's factor of its FP16 inputs (powers of two)
+    float f_head_ = 1.f, f_draft_ = 1.f;                        // of the head's: the model's rows, the drafter's
+    size_t strip_ = 0;                                          // GGUF blocks: FP16 values wb_ holds
     bool factors(std::string& err);
 
     const MuseGlimmerModel* m_ = nullptr;

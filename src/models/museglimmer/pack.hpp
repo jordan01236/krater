@@ -29,6 +29,7 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
+    bool gg = false;                              ///< the projections, the embedding and the head are a GGUF's blocks (section `ggml`)
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {
@@ -53,6 +54,7 @@ struct TensorRef {
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+    uint64_t row_bytes = 0;          ///< a GGUF block matrix's bytes a row (section `ggml`)
 };
 
 /// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,

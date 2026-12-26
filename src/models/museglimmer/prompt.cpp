@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
 #include "models/museglimmer/stage_clock.hpp"
@@ -47,7 +48,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     x_ = c.take<float>(C * E);
     const size_t idle_at = (c.at + 255) & ~(size_t) 255;
     tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
-    wb_ = use_draft ? c.take<uint16_t>(E * E) : nullptr;   // the drafter's matrices (its fc blocks [E][E] the largest); beside mlp_: attn_prompt_g11's room
+    strip_ = E * E;
+    wb_ = use_draft || g.gg ? c.take<uint16_t>(strip_) : nullptr;   // the drafter's matrices (its fc blocks [E][E] the largest); beside mlp_: attn_prompt_g11's room
     idle_ = (size_t) (c.at - idle_at);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
@@ -161,6 +163,10 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "a split over several cards needs BASALT_KRATER_GLIMMER_READ=0";
         return false;
     }
+    if (m.geo().gg && !mx_) {
+        err = "a pack of GGUF blocks needs the FP16 prompt path (BASALT_KRATER_GLIMMER_READ)";
+        return false;
+    }
     if (mx_ && !factors(err)) return false;
     return unpark(err);
 }
@@ -189,6 +195,11 @@ bool PromptPath::factors(std::string& err) {
             return false;
         }
         f_down_[(size_t) l] = below(65504.f / 32.f, s * 6.f * 448.f);
+    }
+    if (g.gg && (!normed(m_->output_norm(), f_head_) || (m_->has_drafter() && !normed(m_->drafter().norm, f_draft_)))) {
+        cudaGetLastError();
+        err = "cannot read the final norms";
+        return false;
     }
     return true;
 }
@@ -252,8 +263,12 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    if (g.gg) {
+        gg_embed(m.gg_embedding(), io_, rows, g.rms_eps, x_, st);
+    } else {
+        const Mat& em = m.embedding();
+        embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    }
     bk::output_edit(x_, nullptr, m.embd_edit(), rows, g.n_embd, g.rms_eps, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
@@ -308,7 +323,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         // the prompt path's last layer gives nothing but its keys and values: no logits, no tap after it
         const bool last = mx_ && l + 1 == g.n_layers && kTapLayers[kTaps - 1] < l;
-        if (mx_) prompt_g11_rows(w.qgkv.w, w.qgkv.scale, QG, last ? 2 * qd : 0, last ? 2 * kd : QG, E, reinterpret_cast<const uint16_t*>(tmp_),
+        if (g.gg) {   // y's rows: q, the gate, k, v
+            const uint16_t* in = reinterpret_cast<const uint16_t*>(tmp_);
+            const float f = f_attn_[(size_t) l];
+            if (!last) {
+                gg_prompt_product(w.gg_qkv, 0, qd, in, f, rows, qg_, QG, wb_, (int64_t) strip_, st);
+                gg_prompt_product(w.gg_qgate, 0, qd, in, f, rows, qg_ + qd, QG, wb_, (int64_t) strip_, st);
+            }
+            gg_prompt_product(w.gg_qkv, qd, 2 * kd, in, f, rows, qg_ + 2 * qd, QG, wb_, (int64_t) strip_, st);
+        } else if (mx_) prompt_g11_rows(w.qgkv.w, w.qgkv.scale, QG, last ? 2 * qd : 0, last ? 2 * kd : QG, E, reinterpret_cast<const uint16_t*>(tmp_),
                                  f_attn_[(size_t) l], rows, qg_, QG, st);
         else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
@@ -333,7 +356,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         stage_time(tiled ? s.window > 0 ? "L attn window g11" : "L attn global g11" : s.window > 0 ? "L attn window old" : "L attn global old", st);
         if (mx_) {   // qp_ (the queries) is spent
             prompt_g11_f16(att_, nullptr, 0.f, rows, (int) qd, 1.f, reinterpret_cast<uint16_t*>(qp_), st);
-            prompt_g11_product(w.o.w, w.o.scale, E, qd, reinterpret_cast<const uint16_t*>(qp_), 1.f, rows, tmp_, E, st);
+            if (g.gg) gg_prompt_product(w.gg_o, 0, E, reinterpret_cast<const uint16_t*>(qp_), 1.f, rows, tmp_, E, wb_, (int64_t) strip_, st);
+            else prompt_g11_product(w.o.w, w.o.scale, E, qd, reinterpret_cast<const uint16_t*>(qp_), 1.f, rows, tmp_, E, st);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
         } else {
@@ -348,9 +372,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             const float fi = f_ffn_[(size_t) l], fd = f_down_[(size_t) l];
             prompt_g11_f16(x_, w.ffn_norm, g.rms_eps, rows, E, fi, in, st);
             stage_time("L norms", st);
-            prompt_g11_swiglu(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, in, fi, rows, mid, fd, st);
+            if (g.gg) gg_prompt_swiglu(w.gg_gate, w.gg_up, in, fi, rows, mid, fd, wb_, (int64_t) strip_, st);
+            else prompt_g11_swiglu(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, in, fi, rows, mid, fd, st);
             stage_time("L gate+up", st);
-            prompt_g11_product(w.down.w, w.down.scale, E, F, mid, fd, rows, mlp_, E, st);
+            if (g.gg) gg_prompt_product(w.gg_down, 0, E, mid, fd, rows, mlp_, E, wb_, (int64_t) strip_, st);
+            else prompt_g11_product(w.down.w, w.down.scale, E, F, mid, fd, rows, mlp_, E, st);
             stage_time("L down", st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,

@@ -115,6 +115,19 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+void Session::head_product(const Shared& x, void* act, int rows, float* y, bool drafter, cudaStream_t st) {
+    if (!g_.gg) return product(x, m_.head(), y, m_.head().rows, rows, act, st);
+    const float f = sh_->prompt.f_head(drafter);
+    gg_f16(act, f, (int64_t) rows * g_.n_embd, static_cast<uint16_t*>(act), st);
+    gg_product(m_.gg_head(), static_cast<const uint16_t*>(act), f, rows, y, m_.head().rows, st);
+}
+
+void Session::embed(const int32_t* tok, int rows, float* x, bool norm, cudaStream_t st) {
+    if (g_.gg) return gg_embed(m_.gg_embedding(), tok, rows, norm ? g_.rms_eps : -1.f, x, st);
+    const Mat& em = m_.embedding();
+    embed_rows(em.w, em.scale, em.rows, tok, rows, g_.n_embd, g_.rms_eps, x, st, norm);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16).
@@ -124,18 +137,16 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     stage_time(nullptr, stream_);
-    const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    embed(tok, rows, x.x, true, stream_);
     bk::output_edit(x.x, nullptr, m_.embd_edit(), rows, E, g_.rms_eps, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     stage_time("a embedding", stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    head_product(x, x.act, head, x.hraw, false, stream_);
     stage_time("k head", stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    softcap_rows(x.hraw, m_.head().rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
     stage_time("l softcap", stream_);
 }
 
@@ -150,7 +161,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        if (g_.gg) {   // q, k and v, then the attention's gate, into their places of a row [q, gate, k, v]
+            uint16_t* in = static_cast<uint16_t*>(x.act);
+            const float f = sh_->prompt.f_attn(l);
+            gg_f16(in, f, (int64_t) rows * E, in, st);
+            gg_product(w.gg_qkv, in, f, rows, x.qg, QG, st, qd, qd);
+            gg_product(w.gg_qgate, in, f, rows, x.qg + qd, QG, st);
+        } else if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         stage_time("b qgkv", st);
         Prep p;
@@ -181,7 +198,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         attn_rows(a, qd, rows, st);
         stage_time(s.window > 0 ? "d attn window" : "e attn global", st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        if (g_.gg) {
+            uint16_t* in = static_cast<uint16_t*>(x.act);
+            gg_f16(in, 1.f, (int64_t) rows * qd, in, st);
+            gg_product(w.gg_o, in, 1.f, rows, x.tmp, E, st);
+        } else if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         bk::output_edit(x.tmp, nullptr, w.edit_attn, rows, E, -1.f, st);
         stage_time("f o", st);
@@ -189,7 +210,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         stage_time("g add_norm", st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+        if (g_.gg) {
+            uint16_t *in = static_cast<uint16_t*>(x.act), *mid = static_cast<uint16_t*>(x.act_h);
+            const float fi = sh_->prompt.f_ffn(l), fd = sh_->prompt.f_down(l);
+            gg_f16(in, fi, (int64_t) rows * E, in, st);
+            gg_swiglu(w.gg_gate, w.gg_up, in, fi, rows, mid, fd, st);
+            stage_time("h gate+up", st);
+            gg_product(w.gg_down, mid, fd, rows, x.mlp, E, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob) {

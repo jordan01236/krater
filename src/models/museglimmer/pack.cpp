@@ -3,6 +3,8 @@
 
 #include "models/museglimmer/model.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
+
 #include "basalt/model/pack_json.hpp"
 
 namespace basalt::models::museglimmer {
@@ -115,6 +117,16 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (!sec) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
+        }
+        if (section == "ggml") {   // tools/convert/museglimmer_gguf.py
+            r.row_bytes = t.get("row_bytes") ? (uint64_t) t.get("row_bytes")->num() : 0;
+            const Json* off = t.get("offset");
+            if (!gg_type(r.type) || r.shape.size() != 2 || r.shape[0] % 256 != 0 || r.row_bytes == 0 || r.bytes != r.row_bytes * r.shape[1] ||
+                r.row_bytes != kernels::iq_row_bytes(r.type, (int64_t) r.shape[0]) || !off || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": malformed GGUF block tensor " + name;
+                return false;
+            }
+            g.gg = true;
         }
         int n = 0;
         if (stq_pair_type(r.type, n)) {
