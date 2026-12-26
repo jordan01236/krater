@@ -46,12 +46,21 @@ using mqa_tc::mma16816_hacc;
 constexpr int kMmaCells = 32;
 constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
 constexpr int kPLd = kMmaCells + 8;     // 40 halves
+#if defined(__HIPCC__)
+constexpr int kBlockHeads = 16;         // AMD's shared memory ends at 64 KB: 4 blocks of 16 heads (55.6 KB), not 2 of 32 (77.7 KB)
+#else
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
-constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
+#endif
+constexpr int kThreads = kBlockHeads * 16;   // 16 warps/block (4 warps/sub-core); 8 with 16 heads
+constexpr int kRowGroups = kBlockHeads / 16; // the warps split over the block's groups of 16 heads
+constexpr int kKeyLoads = 512 / kThreads;    // a tile's 32 key rows at 16 threads a row
 
 constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
                               (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
+#if defined(__HIPCC__)
+static_assert(kSmemBytes <= 65536, "the block's shared memory fits AMD's 64 KB");
+#endif
 
 __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
     float s, c;
@@ -86,11 +95,11 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int h0 = (int) blockIdx.x * M, t = (int) blockIdx.y;
     const int id = lane >> 3, r8 = lane & 7;
-    const int rg = w & 1;
-    const int kh = (w >> 1) & 1;
-    const int cp = w >> 2;   // 0..3 (8 keys/warp)
-    const int dq = w >> 1;   // 0..7 (64 dims/warp)
-    const int c_load = tid >> 4, l16 = tid & 15;
+    const int rg = w % kRowGroups, wg = w / kRowGroups;
+    const int kh = wg & 1;
+    const int cp = wg >> 1;   // 0..3 (8 keys/warp)
+    const int dq = wg;        // 0..7 (64 dims/warp)
+    const int l16 = tid & 15;
 
     // Load scaled Q (32 x 512 floats = 4096 float4 = 8 float4/thread) -> FP16 in smem.
     const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + h0) * kAttnHeadDim);
@@ -213,6 +222,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     // Phase 1: Window rows (FP8 packed or FP16).
     for (int j0 = 0; j0 < wn; j0 += kMmaCells) {
         __syncthreads();
+        for (int kl = 0; kl < kKeyLoads; ++kl) {
+        const int c_load = (tid >> 4) + kl * (kThreads / 16);
         const int j = j0 + c_load;
         const bool vc = j < wn;
         int r = -1;
@@ -262,20 +273,29 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 *reinterpret_cast<uint4*>(dst + 24) = z;
             }
         }
+        }
         __syncthreads();
         run_mma_tile();
     }
 
     // Phase 2: Selected compressed rows (FP4 packed or FP16).
     for (int j0 = 0; j0 < n_sel; j0 += kMmaCells) {
-        const int j = j0 + c_load;
-        int r = -1;
-        if (j < n_sel) {
-            const int id_c = sel_row[j];
-            if (id_c >= 0 && id_c < comp_lim) r = id_c;
+        int rk[kKeyLoads];
+        bool mine = false;
+        for (int kl = 0; kl < kKeyLoads; ++kl) {
+            const int j = j0 + (tid >> 4) + kl * (kThreads / 16);
+            rk[kl] = -1;
+            if (j < n_sel) {
+                const int id_c = sel_row[j];
+                if (id_c >= 0 && id_c < comp_lim) rk[kl] = id_c;
+            }
+            mine = mine || rk[kl] >= 0;
         }
-        const bool any = __syncthreads_or(r >= 0);
+        const bool any = __syncthreads_or(mine);
         if (!any) continue;
+        for (int kl = 0; kl < kKeyLoads; ++kl) {
+        const int c_load = (tid >> 4) + kl * (kThreads / 16);
+        const int r = rk[kl];
         if (l16 == 0) row_ok[c_load] = r >= 0 ? 1 : 0;
         uint16_t* dst = ks + c_load * kLd + l16 * 32;
         if constexpr (kPacked) {
@@ -310,6 +330,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 *reinterpret_cast<uint4*>(dst + 16) = z;
                 *reinterpret_cast<uint4*>(dst + 24) = z;
             }
+        }
         }
         __syncthreads();
         run_mma_tile();
