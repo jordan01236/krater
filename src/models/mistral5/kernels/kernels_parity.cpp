@@ -263,6 +263,16 @@ void test_gdp_commit() {
     for (float* p : {conv, ab, initial, ref, got}) cudaFree(p);
 }
 
+// one add of 4 KiB in each of the blocks' 2 MiB pages, 64 launch-free: a launch a block would be too slow, so 8 launches take turns
+static void touch_all(const std::vector<char*>& big, float* sum, cudaStream_t ws) {
+    static size_t at = 0;
+    // blocks of consecutive memory: relu2 over a stride is not possible, so `add` reads two places at a time
+    for (int j = 0; j < 8; ++j) {
+        const size_t a = at++ * 7919, b = at++ * 7919, n = big.size() * 128;
+        add((const float*) (big[a % n / 128] + (a % n % 128) * (2 << 20)), (const float*) (big[b % n / 128] + (b % n % 128) * (2 << 20)), sum, 1024, ws);
+    }
+}
+
 void test_gdp() {
     GdpShape s;
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
@@ -433,6 +443,68 @@ void test_gdp() {
     const size_t gq = (size_t) R * H * kGdpV / 32 * 36;
     uint8_t *d_gq = zeros<uint8_t>(gq), *d_gqr = zeros<uint8_t>(gq);
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, nullptr);
+    if (g_step_bench) {   // a window's three launches, each alone and as they follow each other
+        cudaStream_t ws;
+        cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking);
+        float *b_conv = zeros<float>((size_t) R * C), *b_in = zeros<float>((size_t) R * C), *b_ab = dev(ab), *b_S = dev(S0), *b_Sw = zeros<float>(S0.size());
+        const char* names[] = {"prep", "scan", "gate", "chain", "chain with stamps", "chain, 2nd stream busy", "chain, polled", "chain after reads", "reads alone", "chain after reads all over", "reads all over alone"};
+        std::vector<char*> big;
+        for (int i = 0; i < 40; ++i) { char* q = nullptr; if (cudaMalloc((void**) &q, (size_t) 256 << 20) == cudaSuccess) big.push_back(q); }
+        std::printf("%zu blocks of 256 MiB\n", big.size());
+        float* b_sum = zeros<float>(1 << 20);
+        std::vector<cudaEvent_t> evs(12000);
+        for (auto& e : evs) cudaEventCreate(&e);
+        cudaStream_t ws2;
+        cudaStreamCreateWithFlags(&ws2, cudaStreamNonBlocking);
+        float* b_ab2 = dev(ab);
+        for (int rows : {1, 4})
+            for (int k = 0; k < 11; ++k) {
+                const int kk = k;
+                const auto go = [&](int n) {
+                    for (int i = 0; i < n; ++i) {
+                        // 32 MB in one place, or the same number of bytes 512 KiB at a time from all over the card
+                        if (kk == 7 || kk == 8) relu2((const float*) big[(size_t) i % big.size()], b_sum, 1 << 20, 1.f, ws);
+                        if (kk == 9 || kk == 10)
+                            for (int j = 0; j < 1; ++j) touch_all(big, b_sum, ws);
+                        const int k = kk == 7 || kk == 9 ? 3 : kk == 8 || kk == 10 ? -1 : kk;
+                        if (k == 0 || k >= 3) gdp_conv_prep(d_proj, ld, d_w, d_st0, rows, s, b_conv, b_in, b_ab, ABW, d_al, d_dt, ws);
+                        if (k == 4) cudaEventRecord(evs[(size_t) i % 4000 * 3], ws);
+                        if (k == 1 || k >= 3) gdp_scan(b_conv, b_ab, ABW, b_S, b_Sw, rows, s, d_out, ws);
+                        if (k == 4) cudaEventRecord(evs[(size_t) i % 4000 * 3 + 1], ws);
+                        if (k == 2 || k >= 3) gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, rows, s, d_y, d_gq, ws);
+                        if (k == 4) cudaEventRecord(evs[(size_t) i % 4000 * 3 + 2], ws);
+                        if (k == 5) gdp_prep(b_conv, b_ab2, ABW, d_al, d_dt, 1, s, ws2);
+                        if (k == 6) while (cudaStreamQuery(ws) != cudaSuccess) {}
+                    }
+                    cudaStreamSynchronize(ws);
+                };
+                go(2000);
+                const auto t0 = std::chrono::steady_clock::now();
+                go(4000);
+                std::printf("bench gdp window %s, %d rows: %.2f us\n", names[k], rows,
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 4000);
+            }
+        // the chain after the card had nothing to do for a while (a wait for the CPU's experts)
+        for (int gap : {0, 20, 100, 300, 1000}) {
+            double us = 0;
+            for (int i = 0; i < 500; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                while (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() < gap) {}
+                const auto t1 = std::chrono::steady_clock::now();
+                for (int c = 0; c < 4; ++c) {
+                    gdp_conv_prep(d_proj, ld, d_w, d_st0, 4, s, b_conv, b_in, b_ab, ABW, d_al, d_dt, ws);
+                    gdp_scan(b_conv, b_ab, ABW, b_S, b_Sw, 4, s, d_out, ws);
+                    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, 4, s, d_y, d_gq, ws);
+                }
+                while (cudaStreamQuery(ws) != cudaSuccess) {}
+                us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+            }
+            std::printf("bench gdp window after %d us idle, 4 rows: %.2f us for four chains\n", gap, us / 500);
+        }
+        cudaStreamDestroy(ws);
+        for (float* p : {b_conv, b_in, b_ab, b_S, b_Sw, b_sum}) cudaFree(p);
+        for (char* q : big) cudaFree(q);
+    }
     cudaStream_t qs;
     cudaStreamCreate(&qs);
     basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
@@ -1260,6 +1332,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::strcmp(argv[1], "--step") == 0) {   // the residual step alone
             g_step_bench = true;
             test_residual();
+            test_gdp();
             return g_fail ? 1 : 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--col") == 0) {   // the column form alone

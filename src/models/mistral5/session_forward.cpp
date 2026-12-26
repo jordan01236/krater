@@ -186,6 +186,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
             look_in("gdp conv", b.state, conv, (int64_t) rows * cc, stream_);
             look_in("gdp ab after prep", b.state, ab, (int64_t) rows * abw, stream_);
+            STAGE("gdp prep");
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
             look_in("gdp scan", b.state, gs_win_ + (size_t) b.state * sf, (int64_t) sf, stream_);
         }
@@ -197,6 +198,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
         STAGE("gdp scan");
     }
+    STAGE("gdp step");
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     look_in("gdp gate", b.state, w.gn, (int64_t) rows * b.gdp.out.K, stream_);
     STAGE("gdp gate");
@@ -217,11 +219,14 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
     mx8(w, s.qkv, x, rows, w.proj, !xq);
+    STAGE("sdsa qkv");
     if (!kw_done) bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+    STAGE("sdsa kw");
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
+    STAGE("sdsa iq");
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);

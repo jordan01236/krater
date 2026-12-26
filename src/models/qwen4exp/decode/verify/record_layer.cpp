@@ -34,12 +34,24 @@
 #include "../../../../kernels/krater_prefetch.hpp"
 #endif
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <exception>
 #include <string>
 
 namespace basalt::core {
 using namespace verify_detail;
+
+// The host's rows summed in the experts' down launch: 2% faster on an RX 7900 XT, slower on an RX 9070 XT.
+static int krater_dm_comb_default() {
+#if defined(BASALT_BACKEND_HIP)
+    int d = 0;
+    hipDeviceProp_t p{};
+    (void) hipGetDevice(&d);
+    if (hipGetDeviceProperties(&p, d) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0) return 1;
+#endif
+    return 0;
+}
 
 // --exp hc_pf_next: a read ends by pulling the next read's int8-row w_down and w_up into L2 (the weights are constant data), so
 // the next read's dependent hops run against L2 rather than DRAM
@@ -627,7 +639,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             static const int kr_comb = [] { const char* e = std::getenv("BASALT_KRATER_COMB"); return e == nullptr ? 3 : std::atoi(e); }();
             if (n >= kr_comb && !dm) k.sum = v_.bo_;
             // experts out of VRAM: the down launch's last blocks wait for the host's rows and add them
-            static const int kr_dm_comb = [] { const char* e = std::getenv("BASALT_KRATER_DM_COMB"); return e == nullptr ? 0 : std::atoi(e); }();
+            static const int kr_dm_comb = [] { const char* e = std::getenv("BASALT_KRATER_DM_COMB"); return e == nullptr ? krater_dm_comb_default() : std::atoi(e); }();
             if (ringed && kr_dm_comb > 0 && n >= kr_dm_comb && v_.dm_->tags && !(lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1)))) {
                 k.sum = v_.bo_;
                 k.cpu_rows = v_.m_ymiss_; k.kind = v_.dm_->plan->kind; k.counts = v_.dm_->plan->counts;
