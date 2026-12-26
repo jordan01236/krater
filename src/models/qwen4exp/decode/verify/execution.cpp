@@ -259,6 +259,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, argmax, probe, T, n_vocab_i,
                                        sp_early, taps_fn = std::move(taps_fn)]() mutable {
             (void) cudaSetDevice(g_dev);
+            if (rec_post) { KraterTime::rows = T; KraterTime::stamp(KraterTime::kWindow, g_cs); }
             const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
             if (e != cudaSuccess) {
                 hip_launch_err_.store((int) e, std::memory_order_release);
@@ -270,6 +271,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 } else if (argmax) {
                     sample_tokens(head_logits_, T, n_vocab_i, nullptr, 0, greedy_params(), m_out_, g_cs);
                 }
+                if (rec_post) KraterTime::stamp(KraterTime::kWindowEnd, g_cs);
                 (void) cudaStreamQuery(g_cs);
                 if (taps_fn) taps_fn();
             }

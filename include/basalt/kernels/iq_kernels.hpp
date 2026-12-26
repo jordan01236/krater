@@ -120,6 +120,13 @@ struct KraterShared {
     /// sum != null: also native_moe_combine_multi's result, sum[t] = parts[t][0..k) . weights[t] + out[t] (k experts a row)
     const float* weights = nullptr;
     float* sum = nullptr;
+    /// with sum, experts out of VRAM: an entry of kind < 0 is the host's row in cpu_rows (mapped, parts' layout), read once
+    /// *cpu_done has reached `ring` (counts[3] such entries; cpu_done is not looked at when there are none)
+    const float* cpu_rows = nullptr;
+    const int32_t *kind = nullptr, *counts = nullptr;
+    const volatile uint32_t* cpu_done = nullptr;
+    unsigned* cpu_seen = nullptr;   ///< device: one thread reads the mapped word and passes the ring on here (dm_combine4_kernel's)
+    uint32_t ring = 0;
     int n_tok = 0, n_embd = 0, n_ff = 0, k = 0;
 };
 bool krater_moe_ok(const NativeExpertLayout& L, const KraterShared& sh, int64_t cap_groups);

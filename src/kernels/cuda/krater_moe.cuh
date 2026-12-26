@@ -21,6 +21,11 @@ struct KrShared {
     float* out;
     const float* weights;
     float* sum;
+    const float* cpu_rows;
+    const int32_t *kind, *counts;
+    const volatile uint32_t* cpu_done;
+    unsigned* cpu_seen;
+    uint32_t ring;
     int n_in, n_ff, blocks, k;
 };
 
@@ -243,10 +248,41 @@ __global__ void __launch_bounds__(256) krater_gu_kernel(const unsigned long long
 // native_moe_combine_multi's kernel for the 32 columns of down block bx, a warp a token
 template<int NC>
 __device__ __forceinline__ void kr_combine(const float* parts, const KrShared& S, int bx, int warp, int lane) {
+    if (S.cpu_rows != nullptr && bx == 0 && warp == 0 && lane == 0) {   // one reader of the mapped word
+        if (S.counts[3] > 0) {
+            while (*S.cpu_done < S.ring) __builtin_amdgcn_s_sleep(2);
+            __threadfence_system();
+        }
+        __hip_atomic_store(S.cpu_seen, S.ring, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
     if (warp >= NC) return;
     const size_t col = (size_t) bx * 32 + lane;
     const float* p = parts + (size_t) warp * S.k * S.n_in + col;
     const float* w = S.weights + (size_t) warp * S.k;
+    if (S.cpu_rows != nullptr && S.counts[3] > 0) {   // the host's rows, once its word says they are in
+        while (__hip_atomic_load(S.cpu_seen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != S.ring) __builtin_amdgcn_s_sleep(1);
+        __threadfence_system();
+        const float* q = S.cpu_rows + (size_t) warp * S.k * S.n_in + col;
+        const int32_t* kd = S.kind + (size_t) warp * S.k;
+        float v[10], we[10];
+        const float* at[10];
+#pragma unroll
+        for (int e = 0; e < 10; ++e) {   // (krater_moe: k is 10 at most)
+            const int i = e < S.k ? e : 0;
+            at[e] = (kr_uniform(kd[i]) < 0 ? q : p) + (size_t) i * S.n_in;
+        }
+#pragma unroll
+        for (int e = 0; e < 10; ++e) we[e] = w[e < S.k ? e : 0], v[e] = kr_fresh(at[e]);   // every load before the first wait: a mapped row takes a microsecond
+        const float sh = kr_fresh(S.out + (size_t) warp * S.n_in + col);
+        __asm__ volatile("" ::: "memory");
+        float sum = v[0] * we[0];
+#pragma unroll
+        for (int e = 1; e < 10; ++e)
+            if (e < S.k) sum += v[e] * we[e];
+        sum += sh;
+        S.sum[(size_t) warp * S.n_in + col] = sum;
+        return;
+    }
     float sum = kr_fresh(p) * w[0];
     for (int e = 1; e < S.k; ++e) sum += kr_fresh(p + (size_t) e * S.n_in) * w[e];
     sum += kr_fresh(S.out + (size_t) warp * S.n_in + col);
@@ -352,7 +388,7 @@ bool krater_moe_ok([[maybe_unused]] const NativeExpertLayout& L, [[maybe_unused]
     return kr_gfx11() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512 && L.relu2_cap <= 0.0f &&
            !L.gelu && L.gate_softcap <= 0.0f && L.up_softcap <= 0.0f && L.swiglu_limit <= 0.0f && !g_old_kernels &&
            !g_grouped_v1 && cap_groups > 0 && cap_groups <= kKrMaxGroups && sh.n_tok >= 1 && sh.n_tok <= 8 &&
-           sh.n_embd == 2048 && sh.n_ff == 512 &&
+           sh.n_embd == 2048 && sh.n_ff == 512 && (sh.cpu_rows == nullptr || sh.k <= 10) &&
            (((uintptr_t) sh.w_gate | (uintptr_t) sh.w_up | (uintptr_t) sh.w_down) & 15u) == 0;
 #else
     return false;
@@ -377,6 +413,7 @@ void krater_moe([[maybe_unused]] const NativeExpertLayout& L, [[maybe_unused]] c
     S.w_down = (const int8_t*) sh.w_down; S.s_down = (const float*) (S.w_down + (size_t) sh.n_ff * sh.n_embd);
     S.gate = sh.gate; S.up = sh.up; S.g = sh.g; S.hq = (block_q8_1*) sh.hq; S.out = sh.out;
     S.n_in = sh.n_embd; S.n_ff = sh.n_ff; S.k = sh.k; S.weights = sh.weights; S.sum = sh.sum;
+    S.cpu_rows = sh.cpu_rows; S.kind = sh.kind; S.counts = sh.counts; S.cpu_done = sh.cpu_done; S.cpu_seen = sh.cpu_seen; S.ring = sh.ring;
     const auto* X = (const block_q8_1*) x_q8_1;
     cudaStream_t s = (cudaStream_t) stream;
     switch (sh.n_tok) {

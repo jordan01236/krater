@@ -625,7 +625,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             k.gate = v_.sh_gate_; k.up = v_.sh_up_; k.g = v_.sh_g_; k.hq = v_.xq_; k.out = v_.shared_;
             k.k = (int) K; k.weights = v_.w_;
             static const int kr_comb = [] { const char* e = std::getenv("BASALT_KRATER_COMB"); return e == nullptr ? 3 : std::atoi(e); }();
-            if (n >= kr_comb && !dm) k.sum = v_.bo_;   // (dm: the combine adds the host's rows)
+            if (n >= kr_comb && !dm) k.sum = v_.bo_;
+            // experts out of VRAM: the down launch's last blocks wait for the host's rows and add them
+            static const int kr_dm_comb = [] { const char* e = std::getenv("BASALT_KRATER_DM_COMB"); return e == nullptr ? 0 : std::atoi(e); }();
+            if (ringed && kr_dm_comb > 0 && n >= kr_dm_comb && v_.dm_->tags && !(lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1)))) {
+                k.sum = v_.bo_;
+                k.cpu_rows = v_.m_ymiss_; k.kind = v_.dm_->plan->kind; k.counts = v_.dm_->plan->counts;
+                k.cpu_done = v_.m_flag_; k.cpu_seen = v_.dm_->cseen; k.ring = (uint32_t) (l - v_.lb_ + 1);
+            }
             k.n_tok = n; k.n_embd = (int) N; k.n_ff = (int) g.n_ff;
             if (krater_moe_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), k, (int64_t) n * K))
                 kr_sh = k;

@@ -95,7 +95,7 @@ void KraterTime::host(int k) {
 
 void KraterTime::stamp(Kind k, cudaStream_t s) {
     if (mode() == 0) return;
-    constexpr int N = 500;
+    constexpr int N = 120;
     static unsigned long long* b = nullptr;
     static int w = -1;
     static int rn[N + 2] = {};
