@@ -716,6 +716,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,
+    # thinking_budget_tokens 0,
     # a "reasoning": {"enabled": false}), then chat_template_kwargs.reasoning_effort, "reasoning_effort" or
     # Responses-style "reasoning": {"effort": ...}, and last the level a reasoning_budget implies
     # (-1: the highest, N: as Anthropic's budget_tokens)
@@ -730,6 +731,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if reasoning.get("enabled") is False:                 # the generic off switch; true is the route's default
         kwargs["enable_thinking"] = False
     if req.get("enable_thinking") is False:               # the top-level switch (vLLM, DashScope); true is the default
+        kwargs["enable_thinking"] = False
+    # llama.cpp ends the thinking at once for a thinking_budget_tokens of 0
+    budget = req.get("thinking_budget_tokens")
+    if budget == 0 and not isinstance(budget, bool) and req.get("reasoning_budget_tokens") is None:
         kwargs["enable_thinking"] = False
     if "reasoning_effort" in template_kw:
         kwargs.update(effort_kwargs(template_kw["reasoning_effort"]))

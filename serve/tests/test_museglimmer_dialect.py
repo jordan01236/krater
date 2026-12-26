@@ -52,6 +52,9 @@ class Template(unittest.TestCase):
             self.assertIn(f"Reasoning strength: {strength}.", self.render(msgs, reasoning_effort=level), level)
         self.assertIn("Reasoning strength: 512.", text)
         self.assertIn("Reasoning strength: 8.", self.render(msgs, enable_thinking=False))
+        self.assertTrue(self.render(msgs, enable_thinking=False).endswith(
+            "<|start|>assistant to=self<|message|><|eom|><|start|>assistant"))
+        self.assertTrue(self.render(msgs).endswith("<|start|>assistant"))
         with self.assertRaises(TemplateRequestError):
             self.render(msgs, reasoning_effort="none")
 

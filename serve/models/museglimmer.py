@@ -31,6 +31,7 @@ EOM = "<|eom|>"
 EOT = "<|eot|>"
 END_TEXT = "<|end_of_text|>"
 ROLE = "assistant"
+SHUT = " to=self" + MESSAGE + EOM + START + ROLE      # an empty reasoning message: the reply goes on after it
 CALLS = "<atem:function_calls>"
 CALLS_END = "</atem:function_calls>"
 INVOKE_END = "</atem:invoke>"
@@ -308,7 +309,9 @@ class _Renderer:
                 calls, n = [], 0
             out.append(m)
         kwargs.setdefault("strftime_now", lambda fmt: datetime.now().strftime(fmt))
-        return self.inner.render(out, tools=tools, add_generation_prompt=add_generation_prompt, bos_token=BOS, **kwargs)
+        shut = kwargs.pop("thinking_shut", False) and add_generation_prompt and out and out[-1].get("role") != "assistant"
+        text = self.inner.render(out, tools=tools, add_generation_prompt=add_generation_prompt, bos_token=BOS, **kwargs)
+        return text + SHUT if shut else text
 
 
 class MuseGlimmer(Dialect):
@@ -344,10 +347,11 @@ class MuseGlimmer(Dialect):
         return level
 
     def template_kwargs(self, kwargs):
-        """The template has no switch that turns the reasoning off: off is its lowest strength."""
+        """The template has no switch that turns the reasoning off: off is its lowest strength and an empty reasoning
+        message at the end of the prompt."""
         out = dict(kwargs)
         if out.pop("enable_thinking", True) is False:
-            out["reasoning_effort"] = "low"
+            out["reasoning_effort"], out["thinking_shut"] = "low", True
         out.pop("preserve_reasoning", None)    # the template keeps every message's reasoning_content
         return out
 
