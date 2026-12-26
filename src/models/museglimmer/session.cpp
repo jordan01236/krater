@@ -1,6 +1,7 @@
 // src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/gpu/main_stream.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::museglimmer {
@@ -137,7 +138,7 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, basalt::gpu::main_stream_priority(0)) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }

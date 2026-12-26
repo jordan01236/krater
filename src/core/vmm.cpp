@@ -237,6 +237,27 @@ bool release(unsigned long long handle) {
     return false;
 }
 
+bool gives_back() {
+    static const bool ok = [] {
+        constexpr uint64_t n = 128ull << 20;
+        size_t before = 0, after = 0, total = 0;
+        uint8_t* va = supported() ? reserve(n) : nullptr;
+        if (va == nullptr) return false;
+        bool good = false;
+        if (const unsigned long long h = map(va, n)) {
+            const bool read = hipMemGetInfo(&before, &total) == hipSuccess;
+            const bool gone = unmap(va, n, h);
+            flush_addresses();
+            good = read && gone && hipMemGetInfo(&after, &total) == hipSuccess && after >= before + n / 2;
+        }
+        release_range(va, n);
+        (void) hipGetLastError();
+        if (!good) basalt::log::info("basalt memory", "this HIP does not give unmapped memory back: the KV is backed whole");
+        return good;
+    }();
+    return ok;
+}
+
 }  // namespace basalt::core::vmm
 
 #else  // !BASALT_BACKEND_HIP
@@ -316,6 +337,7 @@ CUmemAllocationProp device_prop(int dev) {
 }
 }  // namespace
 
+bool gives_back() { return true; }
 bool supported() {
     const Fns& v = fns();
     int supported = 0;

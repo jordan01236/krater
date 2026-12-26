@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -324,10 +325,48 @@ uint64_t ram_padded(uint64_t bytes) {
     return (bytes + kHuge - 1) / kHuge * kHuge;
 }
 
+namespace {
+// Krater: experts the CPU computes want 2 MiB pages: on an RX 9070 XT's host (Ryzen 9800X3D) 18 of Mistral 5 Nano's 48 GiB on
+// base pages took a visit's experts from 0.35 to 0.60 ms, and that came and went with what the page cache had left free
+// at the start. The kernel makes room at the fault: 46 GiB in 2.5 s with 45 GiB of page cache in the way, against
+// 1.6 s on base pages. BASALT_KRATER_HUGE=0: only the huge pages that are free already, as upstream.
+bool huge_all() {
+    static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_HUGE"); return !e || e[0] != '0'; }();
+    return on;
+}
+
+// What the faults left on base pages, once more now that the reads are done and before a pin holds the pages in place.
+void gather_huge(const std::vector<std::pair<uint8_t*, uint64_t>>& spans) {
+    if (!huge_all()) return;
+    constexpr uint64_t kHuge = 2ull << 20;
+    std::vector<uint8_t*> at;
+    for (const auto& [p, n] : spans)
+        for (uint64_t o = 0; p && o + kHuge <= n; o += kHuge) at.push_back(p + o);
+    if (at.size() < 512) return;   // a GiB
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<size_t> left{0};
+    for (int pass = 0; pass < 3; ++pass) {
+        left.store(0);
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < 8; ++t)
+            pool.emplace_back([&] {
+                for (size_t i; (i = next.fetch_add(1)) < at.size();)
+                    if (platform::collapse_hugepages(at[i], kHuge) != platform::Collapse::Done) left.fetch_add(1);
+            });
+        for (std::thread& t : pool) t.join();
+        if (left.load() * 50 < at.size()) break;   // under 2%
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(1)) break;   // a host in pieces: seconds a pass for little
+    }
+    basalt::log::info("basalt", "experts in RAM: %.1f of %.1f GiB on huge pages (gathered in %.1f s)", (at.size() - left.load()) / 512.0,
+                 at.size() / 512.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+}  // namespace
+
 uint8_t* alloc_ram(uint64_t bytes, bool huge) {
     const uint64_t padded = ram_padded(bytes);
     auto* p = (uint8_t*) platform::alloc_aligned((size_t) padded, 2ull << 20);
-    if (p != nullptr) (huge ? platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
+    if (p != nullptr) (huge ? huge_all() ? platform::advise_hugepages_now : platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
     return p;
 }
 
@@ -407,6 +446,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         if (device) *device = allocation.data();
         return p;
     }
+    gather_huge({{allocation.data(), allocation.capacity()}});
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
@@ -419,6 +459,10 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
+    std::vector<std::pair<uint8_t*, uint64_t>> filled;
+    for (size_t i = 0; i < ordinary.size(); ++i)
+        if (ordinary[i]) filled.emplace_back(ordinary[i], ram_padded(bytes[i]));
+    gather_huge(filled);
     auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i)
         if (allocations[i].allocation_pinned()) pins[i] = pin_ram(allocations[i], {}, mapped);

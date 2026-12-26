@@ -227,6 +227,18 @@ int main(int argc, char** argv) {
 
             size_t exact_diff = 0;
             constexpr float kGuard = -777.f;
+            // Krater: IQ1_M's rows sum their blocks in another order than ggml, so they are held to its rounding: 1e-5 of the
+            // rows' own size (guards stay exact); every other type is bit for bit
+            const auto size_of = [](const std::vector<std::vector<float>>& v) {
+                double q = 0, n = 0;
+                for (const auto& w : v) for (float x : w) q += (double) x * x, ++n;
+                return (float) std::sqrt(q / n);
+            };
+            const auto differs = [&](float got, float want, float size) {
+                if (type == GGML_TYPE_IQ1_M && want != kGuard) return !(std::fabs(got - want) <= 1e-5f * size);
+                return std::memcmp(&got, &want, 4) != 0;
+            };
+            const float ref_size = size_of(ref);
             constexpr int r0 = 7, r1 = kRows - 11;
             for (int nt = 1; nt <= MAXT; ++nt) {
                 std::vector<std::vector<float>> out(nt, std::vector<float>(kRows, kGuard));
@@ -236,7 +248,7 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < nt; ++t)
                     for (int r = 0; r < kRows; ++r) {
                         const float want = (r >= r0 && r < r1) ? ref[(size_t) t][(size_t) r] : kGuard;
-                        exact_diff += std::memcmp(&out[(size_t) t][(size_t) r], &want, 4) != 0;
+                        exact_diff += differs(out[(size_t) t][(size_t) r], want, ref_size);
                     }
             }
             if (exact_diff) {
@@ -266,6 +278,7 @@ int main(int argc, char** argv) {
                     gref[(size_t) t][(size_t) r] = (g / (1.f + std::exp(-g))) * u;
                 }
             size_t gu_diff = 0;
+            const float gref_size = size_of(gref);
             for (int nt = 1; nt <= MAXT; ++nt) {
                 std::vector<std::vector<float>> ffo(nt, std::vector<float>(kCols, kGuard));
                 float* fp[MAXT];
@@ -274,7 +287,7 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < nt; ++t)
                     for (int r = 0; r < gr1 + 4; ++r) {
                         const float want = (r >= gr0 && r < gr1) ? gref[(size_t) t][(size_t) r] : kGuard;
-                        gu_diff += std::memcmp(&ffo[(size_t) t][(size_t) r], &want, 4) != 0;
+                        gu_diff += differs(ffo[(size_t) t][(size_t) r], want, gref_size);
                     }
             }
             if (gu_diff) {
@@ -283,7 +296,7 @@ int main(int argc, char** argv) {
                 ++bad;
             }
         }
-        std::printf("  exact AVX-512 IQ gu/down rows & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "bit-exact ok");
+        std::printf("  exact AVX-512 IQ gu/down rows & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "ok (IQ1_M to rounding, the others bit-exact)");
     }
     // ---- multi-token bounds (nt <= 0 no-op, nt = 9, 13 chunking bitwise vs nt = 1) and Q8_K zero/NaN edge cases
     {

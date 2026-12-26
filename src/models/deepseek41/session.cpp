@@ -2,6 +2,7 @@
 //
 // Per layer: Engram (on its layers), hyper-connection mixes and collapse, attention, expansion, the FFN's mixes and
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
+#include "basalt/gpu/main_stream.hpp"
 #include "basalt/gpu/stream_fork.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -241,7 +242,7 @@ public:
         // up on the compressor's layers (graph nodes keep their stream's priority)
         int least = 0, greatest = 0;
         if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, basalt::gpu::main_stream_priority(greatest < least ? greatest + 1 : greatest)) != cudaSuccess ||
             (basalt::gpu::stream_forks_pay() && cudaStreamCreateWithPriority(&mix_st_, cudaStreamNonBlocking, least) != cudaSuccess)) {
             err = "cannot create a CUDA stream";
             return false;

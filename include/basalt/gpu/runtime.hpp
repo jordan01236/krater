@@ -274,33 +274,84 @@ inline bool krater_reroute(const void* dst, const void* src, size_t count, cudaM
     return count > 0 && (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToHost) &&
            basalt::gpu::HostAlias::get().reroute(kind == hipMemcpyHostToDevice ? src : dst, count);
 }
+// Krater: HIP refuses a copy or a fill (hipErrorInvalidValue) whose range lies in more than one mapping of a reserved range (the
+// segments of core/vmm.hpp).  Such a call is done again in parts of one 2 MiB granule, which mappings start and end on; a copy
+// of rows within the card by a kernel (core/device.cu sets it), as rows one by one would take a call each.
+namespace basalt::gpu {
+using Copy2dFn = hipError_t (*)(void*, size_t, const void*, size_t, size_t, size_t, cudaStream_t);
+inline Copy2dFn copy2d_kernel_fn = nullptr;
+template <typename F>
+inline hipError_t by_granules(const void* a, const void* b, size_t count, F&& part) {
+    constexpr size_t kG = (size_t) 2 << 20;
+    const auto left = [](const void* p, size_t at) { return p ? kG - (((uintptr_t) p + at) & (kG - 1)) : kG; };
+    for (size_t at = 0; at < count;) {
+        const size_t la = left(a, at), lb = left(b, at), n = count - at;
+        const size_t m = n < la ? (n < lb ? n : lb) : (la < lb ? la : lb);
+        if (const hipError_t e = part(at, m); e != hipSuccess) return e;
+        at += m;
+    }
+    return hipSuccess;
+}
+inline bool refused_whole(hipError_t e, const void* a, const void* b, size_t count) {   // a range over a granule's end
+    constexpr uintptr_t kG = (uintptr_t) 2 << 20;
+    const auto over = [&](const void* p) { return p && (uintptr_t) p / kG != ((uintptr_t) p + count - 1) / kG; };
+    if (e != hipErrorInvalidValue || count == 0 || !(over(a) || over(b))) return false;
+    (void) hipGetLastError();
+    return true;
+}
+}  // namespace basalt::gpu
 inline cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
     if (krater_reroute(dst, src, count, kind)) return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, nullptr);
-    return hipMemcpy(dst, src, count, kind);
+    const hipError_t e = hipMemcpy(dst, src, count, kind);
+    if (!basalt::gpu::refused_whole(e, dst, src, count)) return e;
+    return basalt::gpu::by_granules(dst, src, count, [&](size_t at, size_t n) { return hipMemcpy((char*) dst + at, (const char*) src + at, n, kind); });
 }
 inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind,
                                    cudaStream_t stream = nullptr) {
     if (krater_reroute(dst, src, count, kind)) return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, stream);
-    return hipMemcpyAsync(dst, src, count, kind, stream);
+    const hipError_t e = hipMemcpyAsync(dst, src, count, kind, stream);
+    if (!basalt::gpu::refused_whole(e, dst, src, count)) return e;
+    return basalt::gpu::by_granules(dst, src, count, [&](size_t at, size_t n) { return hipMemcpyAsync((char*) dst + at, (const char*) src + at, n, kind, stream); });
 }
 inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
                                 size_t width, size_t height, cudaMemcpyKind kind) {
-    return hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    const hipError_t e = hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
+    (void) hipGetLastError();
+    if (height == 1) return cudaMemcpy(dst, src, width, kind);
+    // halves until each lies in one mapping: a refused call costs 2 us, a copy a row would cost far more
+    const size_t h = height / 2;
+    if (const cudaError_t x = cudaMemcpy2D(dst, dpitch, src, spitch, width, h, kind); x != hipSuccess) return x;
+    return cudaMemcpy2D((char*) dst + h * dpitch, dpitch, (const char*) src + h * spitch, spitch, width, height - h, kind);
 }
 inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch,
                                      size_t width, size_t height, cudaMemcpyKind kind,
                                      cudaStream_t stream = nullptr) {
-    return hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+    const hipError_t e = hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
+    if (kind == hipMemcpyDeviceToDevice && basalt::gpu::copy2d_kernel_fn && (((uintptr_t) dst | (uintptr_t) src | dpitch | spitch | width) & 3) == 0) {
+        (void) hipGetLastError();
+        return basalt::gpu::copy2d_kernel_fn(dst, dpitch, src, spitch, width, height, stream);
+    }
+    (void) hipGetLastError();
+    if (height == 1) return cudaMemcpyAsync(dst, src, width, kind, stream);
+    const size_t h = height / 2;
+    if (const cudaError_t x = cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, h, kind, stream); x != hipSuccess) return x;
+    return cudaMemcpy2DAsync((char*) dst + h * dpitch, dpitch, (const char*) src + h * spitch, spitch, width, height - h, kind, stream);
 }
 inline cudaError_t cudaMemcpyPeerAsync(void* dst, int dstDevice, const void* src, int srcDevice,
                                        size_t count, cudaStream_t stream = nullptr) {
     return hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, stream);
 }
 inline cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
-    return hipMemset(devPtr, value, count);
+    const hipError_t e = hipMemset(devPtr, value, count);
+    if (!basalt::gpu::refused_whole(e, devPtr, nullptr, count)) return e;
+    return basalt::gpu::by_granules(devPtr, nullptr, count, [&](size_t at, size_t n) { return hipMemset((char*) devPtr + at, value, n); });
 }
 inline cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t stream = nullptr) {
-    return hipMemsetAsync(devPtr, value, count, stream);
+    const hipError_t e = hipMemsetAsync(devPtr, value, count, stream);
+    if (!basalt::gpu::refused_whole(e, devPtr, nullptr, count)) return e;
+    return basalt::gpu::by_granules(devPtr, nullptr, count, [&](size_t at, size_t n) { return hipMemsetAsync((char*) devPtr + at, value, n, stream); });
 }
 
 // ---- Streams ------------------------------------------------------------------------------------

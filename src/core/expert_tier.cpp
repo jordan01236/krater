@@ -334,7 +334,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
-    by_cols_ = s_.down_by_cols && peers_.empty() && homes_.file == 0 && !any_per_expert && kernels::cpu::cpu_avx512_ok() &&
+    by_cols_ = s_.down_by_cols && peers_.empty() && homes_.file == 0 && !any_per_expert && (kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()) &&
                kernels::mxfp4_down_col_fits(s_.n_embd, s_.n_ff);
     for (const ExpertTierSpec::Layer& el : s_.layers) by_cols_ = by_cols_ && (!el.blob_bytes || (el.relu2_cap > 0 && el.gu_type == 39 && el.d_type == 39));
     for (int l = 0; l < n_layers_; ++l) {

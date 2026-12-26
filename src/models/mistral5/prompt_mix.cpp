@@ -41,10 +41,10 @@ constexpr int kMixPairs = 8192;   // the pairs the CPU takes of a layer at most 
 struct Cost {
     double expert = 35, row = 5.5, group = 10, copy = 0, between = 0, between_row = 5;
     int rows = 16384;   // the widest pass that is split
-    bool on = true;
+    bool on = true, fitted = false;
     Cost() {
         if (const char* e = std::getenv("BASALT_KRATER_SPLIT_COSTS"))
-            on = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%d", &expert, &row, &group, &copy, &between, &between_row, &rows) > 1;
+            on = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%d", &expert, &row, &group, &copy, &between, &between_row, &rows) > 1, fitted = true;
     }
 };
 Cost& cost() {
@@ -68,6 +68,7 @@ struct PromptPath::Mix {
     cudaEvent_t ready = nullptr;
     uint8_t* acts = nullptr;            // [rows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
+    double cpu_ms = 0, cpu_said = 0;    // the pool's time in the first split pass, and what the costs had said
     std::vector<int> round_e;           // the runs of experts of a layer's rounds
     std::vector<int32_t> count, order, job_of, act_of;
     std::vector<uint8_t> where;         // [n_expert] 0 the card, 1 the CPU, 2 copied in, 3 copied ahead
@@ -130,7 +131,7 @@ bool PromptPath::may_split() const {
 bool PromptPath::mix_open(int rows, cudaStream_t st) {
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
-    if (!may_split() || wide_ || rows > cost().rows || staging_.empty() || pass_cap() != 1 || ring_n_ < kParts)
+    if (!may_split() || rows > cost().rows || staging_.empty() || pass_cap() != 1 || ring_n_ * stage_n_ < 2 * kRoundSlots)
         return false;
     const auto refuse = [&] {
         cudaGetLastError();
@@ -182,17 +183,20 @@ bool PromptPath::mix_open(int rows, cudaStream_t st) {
         seen_rows_ = 0;
     }
     if (cost().copy <= 0) {   // the bus of this machine, in steps of 20 us so that every start splits alike
-        const int n = std::min(16, stage_n_);
+        std::vector<int> some;   // of those off the card
+        for (int e = 0; e < g.n_expert && (int) some.size() < std::min(16, stage_n_); ++e)
+            if (!tier->locate(0, e).dev && tier->host_blob(0, e)) some.push_back(e);
+        const int n = (int) some.size();
         double best = 1e9;
-        for (int t = 0; t < 3; ++t) {
+        for (int t = 0; t < 3 && n > 0; ++t) {
             cudaStreamSynchronize(copy_);
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < n; ++i)
-                cudaMemcpyAsync(stage_at(0, i), tier->host_blob(0, i), m_.pack().experts[0].blob_bytes, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpyAsync(stage_at(0, i), tier->host_blob(0, some[(size_t) i]), m_.pack().experts[0].blob_bytes, cudaMemcpyHostToDevice, copy_);
             cudaStreamSynchronize(copy_);
             best = std::min(best, ms_since(t0) * 1000 / n);
         }
-        cost().copy = std::max(20.0, std::round(best / 20) * 20);
+        cost().copy = n > 0 ? std::max(20.0, std::round(best / 20) * 20) : 240;
         basalt::log::info("basalt mistral5", "short prompts: an expert takes %.0f us over the bus", cost().copy);
     }
     x.ahead_l = -1;
@@ -419,7 +423,9 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
         const cpu::NativeFmt& f = tier->fmt(l);
         for (int r = 0; r < rows; ++r)
             if (x.act_of[(size_t) r] >= 0) cpu::native_quant_act(f, x.lat + (size_t) r * LT, x.acts + (size_t) x.act_of[(size_t) r] * cpu::kNativeActBytes);
+        const auto t1 = std::chrono::steady_clock::now();
         tier->pool()->run_split_multi_native(f, x.jobs.data(), (int) x.jobs.size());
+        x.cpu_ms += ms_since(t1), x.cpu_said += cpu_us / 1000;
     }
     bus.join();
     if (fault) std::rethrow_exception(fault);
@@ -428,6 +434,11 @@ void PromptPath::experts_mixed(int l, const float* lat, const int32_t* ids, int 
         cudaStreamQuery(st);
     }
     lap(x.t_cpu);
+    if (Cost& k = cost(); !k.fitted && l + 1 == g.n_moe && x.cpu_said > 0) {   // this CPU's speed, once, from the read that warms the start up; in steps so that every start splits alike
+        const double by = std::clamp(std::round(x.cpu_ms / x.cpu_said * 4) / 4, 0.5, 6.0);
+        k.expert *= by, k.row *= by, k.group *= by, k.fitted = true;
+        basalt::log::info("basalt mistral5", "short prompts: the CPU takes %.2f times the time of a Ryzen 9800X3D", by);
+    }
     x.n_cpu += n_cpu, x.n_pairs += n_out, x.n_copied += n_in;
     static const bool say = std::getenv("BASALT_KRATER_TIME") != nullptr || std::getenv("BASALT_KRATER_SPLIT_LOG") != nullptr;
     if (++x.n_layers == g.n_moe && say)

@@ -1,3 +1,4 @@
+#include "basalt/gpu/main_stream.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -231,7 +232,7 @@ int weights(Context& context) {
     // session call - `session_capture`, `session_replay`, `session_token` and `session_loop` - is handed that stream,
     // because a launch through stream 0 carries a large fixed per-launch cost.
     cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&main_stream, cudaStreamNonBlocking, basalt::gpu::main_stream_priority(0)) != cudaSuccess) {
         basalt::log::error("basalt generate", "cannot create the main stream");
         return 1;
     }

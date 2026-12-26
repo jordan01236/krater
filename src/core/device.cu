@@ -62,6 +62,21 @@ __global__ void small_copy_kernel(SmallCopies c, unsigned words) {
     }
 }
 }  // namespace
+#if defined(BASALT_BACKEND_HIP)
+namespace {
+__global__ void copy2d_kernel(unsigned* dst, uint64_t dp, const unsigned* src, uint64_t sp, unsigned w, unsigned h) {   // (in words)
+    const uint64_t n = (uint64_t) w * h;
+    for (uint64_t i = (uint64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (uint64_t) gridDim.x * 256)
+        dst[i / w * dp + i % w] = src[i / w * sp + i % w];
+}
+hipError_t copy2d(void* dst, size_t dp, const void* src, size_t sp, size_t w, size_t h, cudaStream_t stream) {
+    const uint64_t blocks = ((uint64_t) w / 4 * h + 255) / 256;
+    copy2d_kernel<<<(unsigned) (blocks < 4096 ? blocks : 4096), 256, 0, stream>>>((unsigned*) dst, dp / 4, (const unsigned*) src, sp / 4, (unsigned) (w / 4), (unsigned) h);
+    return cudaGetLastError();
+}
+const bool copy2d_set = (basalt::gpu::copy2d_kernel_fn = copy2d, true);
+}  // namespace
+#endif
 cudaError_t small_copy(std::initializer_list<SmallCopy> jobs, cudaStream_t stream) {
     static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_SMALL_COPY"); return !e || e[0] != '0'; }();
     SmallCopies c{};

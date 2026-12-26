@@ -1,5 +1,6 @@
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
+#include "basalt/gpu/main_stream.hpp"
 #include "basalt/core/krater_time.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -339,7 +340,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, basalt::gpu::main_stream_priority(0)) != cudaSuccess ||
         cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
         err = "cannot create a stream";
         return false;

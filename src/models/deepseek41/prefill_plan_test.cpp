@@ -67,7 +67,8 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 33).chunk == kMinChunk);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
-    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk / 4 * 3);   // Krater: a size between the last two
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 4 * 3 + 1).chunk == kMaxChunk);
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include <cstdlib>
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
@@ -48,8 +49,16 @@ int64_t elastic_kv_floor(Context& context) {
     // On HIP/ROCm (both WDDM and Linux ROCm where 1 GiB hipMemCreate VMM segments OOM), keep elastic KV off by
     // default so ExpertCache uses a flat hipMalloc arena while leaving vmm::supported() true for models that require
     // VMM (e.g. Inkling-2) and explicit --vram-elastic.
+    // Krater: on for Linux (BASALT_KRATER_ELASTIC_KV=0: off, N: cells backed at the start).
+#if defined(__linux__)
+    static const int64_t cells = [] { const char* e = std::getenv("BASALT_KRATER_ELASTIC_KV"); return e ? std::atoll(e) : (long long) -1; }();
+    const int64_t base = cells > 1 ? cells : kv_base;
+    return cells != 0 && o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+           basalt::core::vmm::supported() && o.max_context > base && basalt::core::vmm::gives_back() ? base : 0;
+#else
     (void) o; (void) g; (void) split_same; (void) kv_base;
     return 0;
+#endif
 #else
     return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
            basalt::core::vmm::supported() && o.max_context > kv_base ? kv_base : 0;

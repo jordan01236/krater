@@ -552,7 +552,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     if (f.down_by_cols) {   // only set where the kernel runs (core::ExpertTier::open)
-        mxfp4_512_down_cols(blob + f.down_off, n, hq, nt, out, r0, r1);
+        (avx512 ? mxfp4_512_down_cols : mxfp4_256_down_cols)(blob + f.down_off, n, hq, nt, out, r0, r1);
         return;
     }
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.

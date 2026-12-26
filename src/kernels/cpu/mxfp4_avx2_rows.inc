@@ -25,6 +25,9 @@ constexpr int kMaxT = 8;
 // Pre-unpacked Q8_0 pair for 64 values (2 block_q8_0) per token.
 struct alignas(32) TokPair {
     __m256i y0, y1;
+#if !BASALT_MXFP4_VNNI
+    __m256i u0, u1;   // y + 128
+#endif
     float d0, d1;
 };
 
@@ -73,14 +76,56 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokPair* tb) {
             TokPair& dst = tb[(size_t) ip * NT + t];
             dst.y0 = _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 0].qs);
             dst.y1 = _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 1].qs);
+#if !BASALT_MXFP4_VNNI
+            dst.u0 = _mm256_xor_si256(dst.y0, _mm256_set1_epi8((char) 0x80));
+            dst.u1 = _mm256_xor_si256(dst.y1, _mm256_set1_epi8((char) 0x80));
+#endif
             dst.d0 = h2f(y[t][2 * ip + 0].d);
             dst.d1 = h2f(y[t][2 * ip + 1].d);
         }
     }
 }
 
+#if !BASALT_MXFP4_VNNI
+// One row against several tokens. The tokens' bytes are taken as y + 128, unsigned, so the weights keep their signs and need no
+// vpsignb per token; 128 times the weights' sums, once per block, come off again: the same integers in every lane. Two
+// blocks' scales are one load each. Up to four tokens, so that the sums stay in registers.
+template <int NT>
+inline void row_dot_shifted(const block_mxfp4* w, int npairs, const TokPair* tb, float* res) {
+    const __m128i values128 = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1), top = _mm256_set1_epi8((char) 0x80);
+    __m256 acc1[NT], acc2[NT];
+    for (int t = 0; t < NT; ++t) acc1[t] = acc2[t] = _mm256_setzero_ps();
+    for (int ip = 0; ip < npairs; ++ip) {
+        const block_mxfp4* x = w + 2 * ip;
+        const __m128i q0 = _mm_loadu_si128((const __m128i*) x[0].qs), q1 = _mm_loadu_si128((const __m128i*) x[1].qs);
+        const __m256i w0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values128, _mm_and_si128(q0, m4b))),
+                                                   _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b)), 1);
+        const __m256i w1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values128, _mm_and_si128(q1, m4b))),
+                                                   _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b)), 1);
+        const __m256i off0 = _mm256_maddubs_epi16(top, w0), off1 = _mm256_maddubs_epi16(top, w1);   // at most 2 x 128 x 12
+        const __m256 s0 = _mm256_set1_ps(kE8m0Lut.v[x[0].e]), s1 = _mm256_set1_ps(kE8m0Lut.v[x[1].e]);
+        const TokPair* tk = tb + (size_t) ip * NT;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i p0 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(_mm256_load_si256(&tk[t].u0), w0), off0), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(_mm256_load_si256(&tk[t].u1), w1), off1), ones);
+            acc1[t] = _mm256_fmadd_ps(_mm256_mul_ps(s0, _mm256_broadcast_ss(&tk[t].d0)), _mm256_cvtepi32_ps(p0), acc1[t]);
+            acc2[t] = _mm256_fmadd_ps(_mm256_mul_ps(s1, _mm256_broadcast_ss(&tk[t].d1)), _mm256_cvtepi32_ps(p1), acc2[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(_mm256_add_ps(acc1[t], acc2[t]));
+}
+#endif
+
 template <int R, int NT>
 inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair* tb, float (*res)[kMaxT]) {
+#if !BASALT_MXFP4_VNNI
+    if constexpr (NT > 1 && NT <= 4) {
+        for (int k = 0; k < R; ++k) row_dot_shifted<NT>(w[k], npairs, tb, res[k]);
+        return;
+    }
+#endif
     const __m128i values128 = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
     const __m128i m4b = _mm_set1_epi8(0x0f);
 #if !BASALT_MXFP4_VNNI

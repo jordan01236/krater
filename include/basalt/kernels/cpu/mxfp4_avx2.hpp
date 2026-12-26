@@ -22,6 +22,10 @@ void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// mxfp4_512_down_cols on AVX2, bitwise equal to it: the matrix in the column form (kernels/mxfp4_col.hpp), no negative
+/// activation, whole stripes of 128 rows.
+void mxfp4_256_down_cols(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
+
 /// Explicit ISA rungs (`_base`: AVX2 vpsignb+vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpsignb+vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
@@ -34,6 +38,7 @@ void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const v
 
 #else
 
+inline void mxfp4_256_down_cols(const uint8_t*, int, const void* const*, int, float* const*, int, int) {}
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
                               int, int) {}

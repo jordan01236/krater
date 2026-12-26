@@ -14,6 +14,9 @@ namespace basalt::core::vmm {
 bool supported();
 /// The allocation granularity of the current device (every size and offset below is a multiple of it); 0 on failure.
 uint64_t granularity();
+/// Krater: whether memory unmapped from a range is the card's free memory again (HIP 7.0.2 keeps it: a cache that shrinks for the
+/// KV then gives it nothing).  Asked once, by 128 MiB mapped and unmapped.
+bool gives_back();
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.

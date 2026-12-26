@@ -415,6 +415,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (force && parts > 1) rings = {std::clamp(std::atoi(force), 2, (int) kRing)};
         // The fewest passes (each copies every expert the card lacks), then the most buffers, then the fewest chunks.
         bool found = false;
+        // a read the split takes (prompt_mix.cpp): one chunk, which few buffers serve
+        if (may_split() && mix_bytes(g, rows) > 0)
+            for (const int ring : rings) {
+                const int width = (rows + kMinChunk - 1) / kMinChunk * kMinChunk;
+                rows_ = width;
+                if (width > kMaxChunk || free_b < base + ring * part_b + work_bytes(width) - savings() + mix_bytes(g, width)) continue;
+                found = true, chosen = 1, ring_n_ = ring;
+                break;
+            }
         for (int passes = (rows + kPassRows - 1) / kPassRows; !found && passes <= (rows + kMinChunk - 1) / kMinChunk; ++passes) {
             const int reach = ((rows + passes - 1) / passes + kMinChunk - 1) / kMinChunk * kMinChunk;
             for (const int ring : rings) {

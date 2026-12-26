@@ -1257,6 +1257,16 @@ void advise_hugepages(void* p, uint64_t bytes) {
 #endif
 }
 
+void advise_hugepages_now(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+#else
+    if (p == nullptr || bytes < (2ull << 20) || thp_policy().enabled == "never") return;
+    (void) madvise(p, (size_t) bytes, MADV_HUGEPAGE);
+#endif
+}
+
 void advise_no_hugepages(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     (void) p;
