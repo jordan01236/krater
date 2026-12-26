@@ -25,6 +25,7 @@ class Dialect:
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
     answer_lead = ""                        # opens the next block after reasoning_close when no tool call is forced
     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
+    thinking_shut = ""                      # what a prompt ends with when thinking is off and the next turn is written without it
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     call_newlines = 2                       # newlines the model writes between its thinking and a call

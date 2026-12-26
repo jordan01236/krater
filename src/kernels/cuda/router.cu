@@ -534,6 +534,39 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
+namespace {
+
+__global__ void forecast_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert, int k,
+                                int gate, float inv_spread, float* __restrict__ need) {
+    __shared__ float sb[kMaxExpert];
+    __shared__ float edge[2];
+    const int e = threadIdx.x;
+    float b = score(logits[(size_t) blockIdx.x * n_expert + e], gate) + (bias ? bias[e] : 0.f);
+    if (isnan(b)) b = -INFINITY;
+    sb[e] = b;
+    __syncthreads();
+    int rank = 0;
+    for (int j = 0; j < n_expert; ++j) rank += (sb[j] > b) | ((sb[j] == b) & (j < e));
+    if (rank == k - 1) edge[0] = b;
+    if (rank == k) edge[1] = b;
+    __syncthreads();
+    const float z = (b - 0.5f * (edge[0] + edge[1])) * inv_spread;
+    const float v = z > 20.f ? z : log1pf(expf(z));
+    if (v > 1e-3f) atomicAdd(need + e, v);
+}
+
+}  // namespace
+
+void router_forecast(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, float spread, float* need,
+                     void* stream) {
+    if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k >= a.n_expert)
+        throw std::invalid_argument("router_forecast: unsupported geometry");
+    cudaStream_t st = (cudaStream_t) stream;
+    cudaMemsetAsync(need, 0, (size_t) a.n_expert * sizeof(float), st);
+    if (n_tokens > 0)
+        forecast_kernel<<<dim3(n_tokens), dim3(a.n_expert), 0, st>>>(logits, bias, a.n_expert, a.k, (int) a.gate, 1.f / spread, need);
+}
+
 }  // namespace basalt::kernels
 
 BASALT_CODE_UNIT(router)

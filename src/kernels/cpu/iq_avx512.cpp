@@ -328,11 +328,127 @@ inline void iq1m_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) res[t] = hsum8(accum1[t]) + IQ1M_DELTA * hsum8(accum2[t]);
 }
 
+// ---- IQ1_M (29), the fast rows: the same integer sums as iq1m_row_dot with about half the work per block.
+//  * the grid is kept as g + 1 (0, 1, 2), and a byte shuffle in each 16-value lane, which shares one scale s, turns it into
+//    (g + 1) * s: an unsigned byte, so each token takes one dpbusd per 64 values instead of two and two masked subtracts;
+//  * what the + 1 added, s * sum(y), and the grid shift, +-s * sum(y), need only the sums of y over eight values (`sums8`), one
+//    dpwssd each per 256 values;
+//  * scales come out of their 3-bit fields with one multishift.
+// Only the order of the float additions differs from ggml's.  A token's row rounds the same alone as in a group.
+struct Iq1mGrid {
+    alignas(64) uint64_t g[2048];
+    Iq1mGrid() { for (int i = 0; i < 2048; ++i) g[i] = _mm_cvtsi128_si64(_mm_add_epi8(_mm_cvtsi64_si128((long long) iq1s_grid[i]), _mm_set1_epi8(1))); }
+};
+inline const uint64_t* iq1m_grid1() { static const Iq1mGrid t; return t.g; }
+
+// the sums of y over each eight values, 32 int16 per block
+inline void iq1m_sums8(const block_q8_K* y, int nb, int16_t* s) {
+    const __m512i one8 = _mm512_set1_epi8(1), one16 = _mm512_set1_epi16(1);
+    for (int i = 0; i < nb; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const __m512i w = _mm512_madd_epi16(_mm512_maddubs_epi16(one8, _mm512_loadu_si512(y[i].qs + 64 * j)), one16);   // int32 of 4 values
+            const __m512i p = _mm512_add_epi32(w, _mm512_srli_epi64(w, 32));                                             // low int32 of each 8
+            _mm_storeu_si128((__m128i*) (s + 32 * i + 8 * j), _mm512_cvtepi64_epi16(p));
+        }
+}
+
+// multishift controls: chunk j, 128-bit lane k holds the scale field at bit 16 j + 3 k of the four scale words
+struct alignas(64) Iq1mCtl {
+    uint8_t lut[4][64], sum[64], a[64], o[64], sa[64], so[64];
+    Iq1mCtl() {
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k)
+                for (int b = 0; b < 16; ++b) lut[j][16 * k + b] = (uint8_t) ((16 * j + 3 * k - (b == 2 ? 2 : 1)) & 63);
+        for (int b = 0; b < 64; ++b) {
+            a[b] = b % 16 == 1 ? 0x0E : b % 16 == 2 ? 0x1C : 0;   // bytes 1 and 2 of a lane: s and 2 s, the others 0
+            o[b] = b % 16 == 1 ? 1 : b % 16 == 2 ? 2 : 0;
+        }
+        for (int g = 0; g < 32; ++g) {   // group g of eight values: scale g / 2
+            const int f = g / 2;
+            sum[2 * g] = sum[2 * g + 1] = (uint8_t) ((16 * (f / 4) + 3 * (f % 4) - 1) & 63);
+            sa[2 * g] = 0x0E; so[2 * g] = 1; sa[2 * g + 1] = so[2 * g + 1] = 0;
+        }
+    }
+};
+inline const Iq1mCtl& iq1m_ctl() { static const Iq1mCtl c; return c; }
+
+inline __m512i iq1m_load8(const uint64_t* G, const uint16_t* ix) {
+    const auto two = [&](int k) { return _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd((const double*) (G + ix[k])), (const double*) (G + ix[k + 1]))); };
+    const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(two(0)), two(2), 1), hi = _mm256_inserti128_si256(_mm256_castsi128_si256(two(4)), two(6), 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+template <int NT>
+inline void iq1m_row_fast(const uint8_t* row, int nb, const block_q8_K* const* y, const int16_t* const* s8, float* res) {
+    const uint64_t* const G = iq1m_grid1();
+    const Iq1mCtl& c = iq1m_ctl();
+    const __m512i la = _mm512_load_si512(c.a), lo = _mm512_load_si512(c.o), sa = _mm512_load_si512(c.sa), so = _mm512_load_si512(c.so);
+    const __m512i cs = _mm512_load_si512(c.sum), zero = _mm512_setzero_si512(), k8 = _mm512_set1_epi16(8), k7 = _mm512_set1_epi16(0x0700);
+    const __m512i ctl[4] = {_mm512_load_si512(c.lut[0]), _mm512_load_si512(c.lut[1]), _mm512_load_si512(c.lut[2]), _mm512_load_si512(c.lut[3])};
+    const __m512 delta = _mm512_set1_ps(IQ1M_DELTA);
+    __m512 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+    constexpr int W = 32;   // blocks whose indices are worked out before their products read them back
+    alignas(64) uint16_t ix[W][32], half[W];
+    __mmask32 neg[W];
+    for (int i0 = 0; i0 < nb; i0 += W) {
+        const int nw = nb - i0 < W ? nb - i0 : W;
+        const block_iq1_m* const B = (const block_iq1_m*) (row + (size_t) i0 * sizeof(block_iq1_m));
+        for (int i = 0; i < nw; ++i) {
+            const block_iq1_m* blk = B + i;
+            _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
+            // the 32 grid indices: qs[k] | (low 3 bits of nibble k of qh) << 8; the nibble's top bit is the group's shift sign
+            const __m256i n0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) blk->qh));
+            const __m512i nib = _mm512_cvtepu8_epi16(_mm256_or_si256(n0, _mm256_slli_epi16(n0, 4)));
+            neg[i] = _mm512_test_epi16_mask(nib, k8);
+            _mm512_store_si512(ix[i], _mm512_ternarylogic_epi64(_mm512_slli_epi16(nib, 8), k7, _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) blk->qs)), 0xEA));   // (a & b) | c
+            half[i] = (uint16_t) _pext_u64(u64((const uint8_t*) blk->scales), 0xF000F000F000F000ull);   // the block's own factor sits in the scale words' top nibbles
+        }
+        alignas(64) float dw[W];
+        for (int i = 0; i < nw; i += 16) _mm512_store_ps(dw + i, _mm512_cvtph_ps(_mm256_load_si256((const __m256i*) (half + i))));
+        for (int i = 0; i < nw; ++i) {
+            const __m512i sc = _mm512_set1_epi64((long long) u64((const uint8_t*) B[i].scales));
+            __m512i s1[NT];
+            for (int t = 0; t < NT; ++t) s1[t] = zero;
+            for (int j = 0; j < 4; ++j) {
+                const __m512i lut = _mm512_ternarylogic_epi64(_mm512_multishift_epi64_epi8(ctl[j], sc), la, lo, 0xEA);
+                const __m512i w = _mm512_shuffle_epi8(lut, iq1m_load8(G, ix[i] + 8 * j));
+                for (int t = 0; t < NT; ++t) s1[t] = _mm512_dpbusd_epi32(s1[t], w, _mm512_loadu_si512((const void*) (y[t][i0 + i].qs + 64 * j)));
+            }
+            const __m512i ls = _mm512_ternarylogic_epi64(_mm512_multishift_epi64_epi8(cs, sc), sa, so, 0xEA);   // int16: the scale of each group
+            const __m512i mls = _mm512_sub_epi16(zero, ls), sls = _mm512_mask_mov_epi16(ls, neg[i], mls);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i ys = _mm512_loadu_si512(s8[t] + 32 * (i0 + i));
+                const __m512 a = _mm512_cvtepi32_ps(_mm512_dpwssd_epi32(s1[t], mls, ys)), b = _mm512_cvtepi32_ps(_mm512_dpwssd_epi32(zero, sls, ys));
+                acc[t] = _mm512_fmadd_ps(_mm512_set1_ps(y[t][i0 + i].d * dw[i]), _mm512_fmadd_ps(b, delta, a), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+// what iq1m_row_fast needs of each token beside its values: the sums of eight. BASALT_KRATER_IQ1M=0 (or a row past 64 blocks):
+// none, and the rows take iq1m_row_dot, bit for bit ggml's.
+template <int TY, int NT> struct RowSums { RowSums(const block_q8_K* const*, int) {} };
+template <int NT> struct RowSums<29, NT> {
+    static constexpr int kBlocks = 64;
+    alignas(64) int16_t s[NT][32 * kBlocks];
+    const int16_t* p[NT] = {};
+    RowSums(const block_q8_K* const* y, int nb) {
+        static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_IQ1M"); return !e || std::atoi(e) != 0; }();
+        if (!on || nb > kBlocks) return;
+        for (int t = 0; t < NT; ++t) {
+            iq1m_sums8(y[t], nb, s[t]);
+            p[t] = s[t];
+        }
+    }
+};
+
 // the exact dots of one row for NT tokens: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S
 template <int TY, int NT>
-inline void exact_dot(const uint8_t* row, int nb, const block_q8_K* const* y, float* res) {
+inline void exact_dot(const uint8_t* row, int nb, const block_q8_K* const* y, float* res, const RowSums<TY, NT>& sums) {
     if constexpr (TY == 19) iq1s_row_dot<NT>(row, nb, y, res);
-    else if constexpr (TY == 29) iq1m_row_dot<NT>(row, nb, y, res);
+    else if constexpr (TY == 29) sums.p[0] ? iq1m_row_fast<NT>(row, nb, y, sums.p, res) : iq1m_row_dot<NT>(row, nb, y, res);
     else row_dot_exact<TY, NT>(row, nb, y, res);
 }
 
@@ -343,9 +459,10 @@ void exact_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, fl
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float g[NT], u[NT];
+    const RowSums<TY, NT> sums(y, nb);
     for (int r = r0; r < r1; ++r) {
-        exact_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
-        exact_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        exact_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g, sums);
+        exact_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u, sums);
         for (int t = 0; t < NT; ++t) {
             if (scaled) {
                 g[t] *= sg;
@@ -365,8 +482,9 @@ void exact_rows(const uint8_t* w, size_t row_bytes, int nb, const void* const* a
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
+    const RowSums<TY, NT> sums(y, nb);
     for (int r = r0; r < r1; ++r) {
-        exact_dot<TY, NT>(w + (size_t) r * row_bytes, nb, y, res);
+        exact_dot<TY, NT>(w + (size_t) r * row_bytes, nb, y, res, sums);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }

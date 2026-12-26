@@ -45,4 +45,10 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
 
+/// need[e] = -log of the chance that none of the tokens picks expert e, from logits of rows that are not the layer's own
+/// (an earlier layer's): each token picks e with sigmoid((s + bias - t) / spread), t halfway between its k-th and the next
+/// score. For ranking only: it chooses which experts are read early, never which ones compute.
+void router_forecast(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, float spread, float* need,
+                     void* stream);
+
 }  // namespace basalt::kernels

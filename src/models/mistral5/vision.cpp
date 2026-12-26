@@ -11,14 +11,19 @@
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 
@@ -139,9 +144,28 @@ struct ImageEncoder::Impl {
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
     uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
     uint64_t host_bytes = 0;
+    // BASALT_KRATER_VISION_STREAM=1: the layers stay in the model file, and `host` holds the globals and two layers a picture's
+    // encode reads into in turn. For a machine whose RAM the experts fill.
+    struct Piece {
+        uint64_t file, bytes, at;
+    };
+    std::vector<std::vector<Piece>> pieces;   // each layer's tensors, empty when `host` holds them all
+    int fd = -1;
 
     ~Impl() {
         if (host) cudaFreeHost(host);
+        if (fd >= 0) ::close(fd);
+    }
+    /// Layer l's slices from the file into `dst`, a thread for each of its matrices.
+    bool read_layer(int l, uint8_t* dst) const {
+        std::atomic<bool> good{true};
+        std::vector<std::thread> t;
+        for (const Piece& p : pieces[(size_t) l])
+            t.emplace_back([&, p] {
+                if (!platform::pread_all(fd, dst + p.at, p.bytes, p.file)) good = false;
+            });
+        for (std::thread& x : t) x.join();
+        return good;
     }
     int max_patches() const {
         const int side = (image - 1) / kCell + 1;
@@ -245,14 +269,26 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     ls.attn_norm = slice((uint64_t) W * 4);
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
-    m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    const char* stream_env = std::getenv("BASALT_KRATER_VISION_STREAM");
+    const bool stream = stream_env && std::atoi(stream_env) != 0 && m->layers > 2;
+    m->host_bytes = m->g_bytes + (uint64_t) (stream ? 2 : m->layers) * ls.bytes;
+    if (stream && (m->fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        err = "the encoder's file handle";
+        return false;
+    }
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
+    std::vector<Impl::Piece>* layer_pieces = nullptr;   // set: note where the tensor lies instead of reading it
+    uint8_t* layer_base = nullptr;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
             err = name + ": missing or not of the encoder's shape";
             return false;
+        }
+        if (layer_pieces) {
+            layer_pieces->push_back({t->offset, bytes, (uint64_t) (dst - layer_base)});
+            return true;
         }
         if (!platform::pread_all(fd, dst, bytes, t->offset)) {
             err = "reading " + name + " failed";
@@ -274,7 +310,12 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         }
     }
     for (int l = 0; l < m->layers; ++l) {
-        uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
+        uint8_t* base = m->host + m->g_bytes + (uint64_t) (stream ? 0 : l) * ls.bytes;
+        if (stream) {
+            m->pieces.emplace_back();
+            layer_pieces = &m->pieces.back();
+            layer_base = base;
+        }
         const std::string b = "v.blk." + std::to_string(l) + ".";
         if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
             !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
@@ -385,8 +426,16 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int b = l & 1;
+        const bool stream = !m.pieces.empty();
+        if (stream) {   // the bounce half is free once the layer before it there is on the card
+            if (l >= 2) ok = ok && cuda_ok(cudaEventSynchronize(ready[b]), "streaming a layer", err);
+            if (ok && !m.read_layer(l, m.host + m.g_bytes + (uint64_t) b * m.ls.bytes)) {
+                err = "reading the encoder's layer " + std::to_string(l) + " failed";
+                ok = false;
+            }
+        }
         if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
-        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes,
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) (stream ? b : l) * m.ls.bytes, m.ls.bytes,
                                            cudaMemcpyHostToDevice, cs), "streaming a layer", err);
         cudaEventRecord(ready[b], cs);
     };

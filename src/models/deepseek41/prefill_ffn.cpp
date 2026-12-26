@@ -25,7 +25,10 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/ring_reader.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cublas_v2.h>
@@ -46,6 +49,11 @@ namespace {
 
 using prefillp::kStageExperts;
 constexpr int kReadThreads = 8;     // concurrent blob reads
+constexpr int kGuessLayers = 3;     // layers whose experts a layer's rows forecast
+constexpr int kGuessRows = 2048;    // ... from this many of its last rows
+constexpr float kGuessSpread = 0.01f;   // of the forecast's odds, in router score (scores of a layer spread over ~0.1)
+constexpr float kSureNeed = 1.2f;   // -log(1 - p) from which a forecast expert is copied to the card before the routing (p 0.7)
+constexpr int kLeastLaunch = 8;     // file experts a launch waits for while more are being read
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
@@ -100,7 +108,10 @@ public:
     ~Impl() override {
         core::OnDevice here(device_);
         stop_prefetch();
+        rr_.stop();
         if (copy_) cudaStreamSynchronize(copy_);
+        for (const auto& o : rr_out_) cudaEventDestroy(o.first);
+        if (fc_ev_) cudaEventDestroy(fc_ev_);
         if (dq_st_) cudaStreamSynchronize(dq_st_);
         if (ids_st_) cudaStreamSynchronize(ids_st_);
         for (int i = 0; i < 2; ++i)
@@ -268,7 +279,9 @@ public:
         cudaEventRecord(ids_ev_out_, ids_st_);
         ids_staged_layer_ = il;
         ids_staged_tokens_ = T;
-        if (il == tier_lo_) {
+        if (il == tier_lo_ && guided()) {
+            begin_guided(T);
+        } else if (il == tier_lo_) {
             stop_prefetch();
             ahead_ = false;
             ahead_primed_ = true;
@@ -308,6 +321,7 @@ public:
             err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
             return false;
         }
+        if (guided()) return routed_guided(il, T, x, ids, w, out, st, err);
         if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
             ahead_ = false;
@@ -333,6 +347,7 @@ public:
             }
             by[(size_t) h_ids_[e]].push_back(e);
         }
+        trace_routes(il, T, by);
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
@@ -391,7 +406,7 @@ public:
                         const int q = from_file[i];
                         const int e = used[b0 + (size_t) q];
                         const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                        if (!m_.read_expert(B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
                     }
                 };
                 std::vector<std::thread> th;
@@ -924,7 +939,7 @@ private:
 
     // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
     bool plan_share(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s,
-                    int32_t* map_h, void* stream, std::string& err) {
+                    int32_t* map_h, void* stream, std::string& err, int64_t before = 0) {
         const int K = g_.n_used;
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         if ((int64_t) T * K >= prefillp::ahead_pairs()) return true;
@@ -994,7 +1009,7 @@ private:
         }
         if (rows == 0 && peer.empty()) return true;
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
-        int64_t at = 0;
+        int64_t at = before;   // rows of experts taken out of `used` already
         for (int e : used) at += (int64_t) by[(size_t) e].size();
         if (!peer.empty()) {
             if (!start_peer(il, T, x, by, peer, at, at, map_h, stream, err)) return false;
@@ -1061,6 +1076,22 @@ private:
                                         layer_tokens_[(size_t) l]);
             for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
         }
+    }
+
+    // BASALT_KRATER_ROUTES=FILE: each prompt layer's experts, one line "layer tokens id:rows:home ..." (home d, p or f).
+    void trace_routes(int il, int T, const std::vector<std::vector<int32_t>>& by) {
+        static FILE* const f = [] {
+            const char* e = std::getenv("BASALT_KRATER_ROUTES");
+            return e ? std::fopen(e, "w") : nullptr;
+        }();
+        if (!f || !tier_) return;
+        std::fprintf(f, "%d %d", il, T);
+        for (int e = 0; e < g_.n_expert; ++e) {
+            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
+            std::fprintf(f, " %d:%d:%c", e, (int) by[(size_t) e].size(), src.dev ? 'd' : src.pinned ? 'p' : 'f');
+        }
+        std::fputc('\n', f);
+        std::fflush(f);
     }
 
     // Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
@@ -1230,6 +1261,405 @@ private:
         return true;
     }
 
+    // ---- the guided path: one card, experts in the file. Every expert's rows run once its blob is on the card, in whatever
+    // order the blobs get there; the row map puts them together. What the forecast is sure of is copied before the routing
+    // is known; the file's experts are read by need, then by forecast (RingReader).
+    bool guided() const {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_KRATER_GUIDED");
+            return !e || std::atoi(e) != 0;
+        }();
+        return on && tier_ && !has_stq_ && m_.cards() == 1 && !tier_->peer() && !has_share();
+    }
+
+    struct Stage;
+    struct Group {
+        Stage* s = nullptr;
+        int layer = 0;
+        std::vector<int> experts;
+    };
+
+    void begin_guided(int T) {
+        stop_prefetch();
+        rr_.stop();
+        cudaStreamSynchronize(copy_);
+        for (const auto& o : rr_out_) pf_events_.push_back(o.first);
+        rr_out_.clear();
+        early_.clear();
+        fc_layers_ = 0;
+        const PromptHost& host = m_.prompt_host();
+        ring_ = host.ring;
+        const bool wide = (int64_t) T * g_.n_used >= prefillp::ahead_pairs() && ahead_buffers();
+        lanes_.clear();
+        if (wide) for (Stage& s : dstage_) lanes_.push_back(&s);
+        else for (Stage& s : stage_) lanes_.push_back(&s);
+        lane_ = 0;
+        const int NE = g_.n_expert;
+        rr_.start(run_layers_, NE, host.ring_pieces, kReadThreads, [this, NE](int key, int slot) {
+            const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + key / NE)];
+            return m_.read_expert(ring_ + (size_t) slot * slot_, el.blob_bytes,
+                                  m_.pack().experts_range.offset + el.offset + (uint64_t) (key % NE) * el.blob_bytes);
+        });
+    }
+
+    void forecast(int il, int T, const float* x, bool picture, void* stream) override {
+        fc_layers_ = 0;
+        if (!guided()) return;
+        core::OnDevice here(device_);
+        const int l = il - tier_lo_, NE = g_.n_expert;
+        const int n = std::min({kGuessLayers, run_layers_ - 1 - l, T > kGuessRows ? 2 : kGuessLayers});
+        if (n <= 0) return;
+        if (!fc_need_) {
+            if (!dev(fc_logits_, (size_t) kGuessRows * NE * 4) || !dev(fc_need_, (size_t) kGuessLayers * NE * 4) ||
+                !pin(h_need_, (size_t) kGuessLayers * NE * 4) || cudaEventCreateWithFlags(&fc_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                return;
+            }
+        }
+        cudaStream_t st = (cudaStream_t) stream;
+        RouterArgs ra;
+        ra.n_expert = NE;
+        ra.n_embd = g_.n_embd;
+        ra.k = g_.n_used;
+        for (int j = 0; j < n; ++j) {
+            const int at = il + 1 + j;
+            const DevTensor* gate = m_.tensor(at, "ffn_gate_inp.weight");
+            const DevTensor* bias = picture ? m_.tensor(at, "exp_probs_b_vl.bias") : nullptr;
+            if (!bias) bias = m_.tensor(at, "exp_probs_b.bias");
+            if (!gate) return;
+            const int rows = std::min({T, kGuessRows, layer_tokens_[(size_t) (l + 1 + j)]});
+            if (rows <= 0) return;
+            const float* from = x + (size_t) (T - rows) * g_.n_embd;
+            if (rows >= 256 && g_.n_embd % 32 == 0) kernels::f32_rows_dot(from, (const float*) gate->ptr, fc_logits_, rows, NE, g_.n_embd, st);
+            else kernels::router_logits(from, (const float*) gate->ptr, rows, ra, fc_logits_, st);
+            router_forecast(fc_logits_, bias ? (const float*) bias->ptr : nullptr, rows, ra, kGuessSpread, fc_need_ + (size_t) j * NE, st);
+        }
+        cudaMemcpyAsync(h_need_, fc_need_, (size_t) n * NE * 4, cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(fc_ev_, st);
+        fc_layers_ = n;
+        fc_from_ = l;
+        fc_told_ = false;
+    }
+
+    // Once the forecast is on the host: its file experts to the reader. True when it is known.
+    bool tell_reader(bool wait) {
+        if (fc_layers_ == 0) return false;
+        if (fc_told_) return true;
+        if (wait) cudaEventSynchronize(fc_ev_);
+        else if (cudaEventQuery(fc_ev_) != cudaSuccess) return false;
+        fc_told_ = true;
+        const int NE = g_.n_expert;
+        std::vector<int> keys;
+        std::vector<std::pair<float, int>> rank;
+        for (int j = 0; j < fc_layers_; ++j) {
+            rank.clear();
+            // the further a layer, the surer a guess has to be: the ring holds little more than one layer
+            const float least = j == 0 ? 0.1f : j == 1 ? 0.7f : 1.6f;
+            for (int e = 0; e < NE; ++e) {
+                const float v = h_need_[(size_t) j * NE + e];
+                if (v < least) continue;
+                const core::ExpertTier::Source src = tier_->locate(fc_from_ + 1 + j, e);
+                if (!src.dev && !src.pinned) rank.emplace_back(-v, (fc_from_ + 1 + j) * NE + e);
+            }
+            std::sort(rank.begin(), rank.end());
+            for (const auto& r : rank) keys.push_back(r.second);
+        }
+        rr_.guess(std::move(keys));
+        return true;
+    }
+
+    void free_ring(bool wait_oldest) {
+        while (!rr_out_.empty()) {
+            auto& [ev, slots] = rr_out_.front();
+            if (wait_oldest) {
+                cudaEventSynchronize(ev);
+                wait_oldest = false;
+            } else if (cudaEventQuery(ev) != cudaSuccess) {
+                break;
+            }
+            rr_.release(slots);
+            pf_events_.push_back(ev);
+            rr_out_.pop_front();
+        }
+    }
+
+    // Copies `experts` of tier layer `l` (`slot[i]` >= 0: from that ring slot) into the next lane.
+    bool stage_group(int l, const std::vector<int>& experts, const std::vector<int>& slot, Group& gr, std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+        const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 && mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
+        Stage& D = *lanes_[lane_++ % lanes_.size()];
+        cudaEventSynchronize(D.copied);            // its pointer tables are free
+        cudaStreamWaitEvent(copy_, D.done, 0);     // and so are its blobs
+        std::vector<int> held;
+        for (size_t q = 0; q < experts.size(); ++q) {
+            uint8_t* dst = D.blobs + staged_stride(el) * q;
+            const core::ExpertTier::Source src = tier_->locate(l, experts[q]);
+            D.h_w_gu[q] = dst;
+            D.h_w_dn[q] = dst + L.down_off;
+            if (slot[q] >= 0) {
+                cudaMemcpyAsync(dst, ring_ + (size_t) slot[q] * slot_, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                held.push_back(slot[q]);
+            } else if (src.dev && zero_copy) {
+                D.h_w_gu[q] = src.dev;
+                D.h_w_dn[q] = (const uint8_t*) src.dev + L.down_off;
+            } else if (src.dev) {
+                cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+            } else {
+                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+            }
+        }
+        if (zero_copy) {
+            cudaMemcpyAsync(D.w_gu, D.h_w_gu, experts.size() * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+            cudaMemcpyAsync(D.w_dn, D.h_w_dn, experts.size() * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+        }
+        cudaEventRecord(D.copied, copy_);
+        if (!held.empty()) {
+            cudaEvent_t ev = nullptr;
+            if (!pf_events_.empty()) {
+                ev = pf_events_.back();
+                pf_events_.pop_back();
+            } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = "deepseek41: cannot create a ring event";
+                return false;
+            }
+            cudaEventRecord(ev, copy_);
+            rr_out_.emplace_back(ev, std::move(held));
+        }
+        gr.s = &D;
+        gr.layer = l;
+        gr.experts = experts;
+        return true;
+    }
+
+    // Copies what the forecast is sure of for layer `l` while a lane is left over: RAM experts and file ones already read.
+    bool stage_early(int l, std::string& err) {
+        if (l >= run_layers_ || fc_layers_ == 0 || !fc_told_ || fc_from_ + 1 != l) return true;
+        const int NE = g_.n_expert;
+        while (early_.size() + 1 < lanes_.size()) {
+            std::vector<std::pair<float, int>> ram;
+            std::vector<int> file;
+            std::vector<uint8_t> staged((size_t) NE, 0);
+            for (const Group& gr : early_)
+                for (int e : gr.experts) staged[(size_t) e] = 1;
+            for (int e = 0; e < NE; ++e) {
+                const float v = h_need_[e];
+                if (v < kSureNeed || staged[(size_t) e]) continue;
+                const core::ExpertTier::Source src = tier_->locate(l, e);
+                if (src.pinned) ram.emplace_back(-v, e);
+                else if (!src.dev) file.push_back(l * NE + e);
+            }
+            std::vector<std::pair<int, int>> got;
+            if (!file.empty() && !rr_.take(file, 1, kStageExperts, 0, got)) {
+                err = "deepseek41: short read of an expert blob";
+                return false;
+            }
+            std::sort(ram.begin(), ram.end());
+            std::vector<int> ex, slot;
+            for (const auto& g : got) {
+                ex.push_back(g.first % NE);
+                slot.push_back(g.second);
+            }
+            for (const auto& r : ram) {
+                if ((int) ex.size() == kStageExperts) break;
+                ex.push_back(r.second);
+                slot.push_back(-1);
+            }
+            if (ex.empty()) return true;
+            early_.emplace_back();
+            if (!stage_group(l, ex, slot, early_.back(), err)) return false;
+            if ((int) ex.size() < kStageExperts) return true;
+        }
+        return true;
+    }
+
+    bool routed_guided(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
+                       std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const int K = g_.n_used, NE = g_.n_expert, l = il - tier_lo_;
+        const ExpertLayer& el = m_.pack().experts[(size_t) il];
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+        if (L.bytes != el.blob_bytes) {
+            err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
+            return false;
+        }
+        if (!tok_all_ && !dev(tok_all_, (size_t) cap_ * K * 4)) {
+            err = "out of memory for the prefill expert buffers";
+            return false;
+        }
+        if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
+            cudaEventSynchronize(ids_ev_out_);
+            ids_staged_layer_ = -1;
+        } else {
+            cudaStreamSynchronize(st);
+            basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
+        }
+        const int buf = il & 1;
+        cudaEventSynchronize(h_done_[buf]);
+        int32_t *const map_h = h_map_[buf], *const tok_h = h_tok_[buf];
+        std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
+        for (int e = 0; e < T * K; ++e) {
+            if (h_ids_[e] < 0 || h_ids_[e] >= NE) {
+                err = "deepseek41: router returned a bad expert id";
+                return false;
+            }
+            by[(size_t) h_ids_[e]].push_back(e);
+        }
+        trace_routes(il, T, by);
+
+        // the experts still to stage: here (card or RAM) and in the file
+        std::vector<uint8_t> staged((size_t) NE, 0);
+        int64_t before = 0;
+        for (const Group& gr : early_)
+            for (int e : gr.experts) {
+                staged[(size_t) e] = 1;
+                before += (int64_t) by[(size_t) e].size();
+            }
+        std::vector<int> used, file;
+        for (int e = 0; e < NE; ++e)
+            if (!by[(size_t) e].empty() && !staged[(size_t) e]) used.push_back(e);
+        for (int e : used) {
+            const core::ExpertTier::Source src = tier_->locate(l, e);
+            if (!src.dev && !src.pinned) file.push_back(l * NE + e);
+        }
+        rr_.enter(l);
+        rr_.want(file);
+        tell_reader(false);
+        Share share;
+        if (!plan_share(il, T, x, by, used, share, map_h, st, err, before)) return false;
+        used.erase(std::remove_if(used.begin(), used.end(), [&](int e) {
+            const core::ExpertTier::Source src = tier_->locate(l, e);
+            return !src.dev && !src.pinned;
+        }), used.end());
+
+        const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 && mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+        int64_t pos = 0;
+        size_t bnd_off = 0;
+        // a staged group's products; an expert the routing did not pick has no rows and takes no tile
+        auto run = [&](const Group& gr) {
+            Stage& D = *gr.s;
+            cudaStreamWaitEvent(st, D.copied, 0);
+            const int n = (int) gr.experts.size();
+            auto rows_of = [&](int q) { return (int64_t) by[(size_t) gr.experts[(size_t) q]].size(); };
+            for (int q0 = 0; q0 < n;) {
+                if (rows_of(q0) == 0) {
+                    ++q0;
+                    continue;
+                }
+                int q1 = q0, last = q0;
+                int64_t rows = 0, max_rows = 0;
+                while (q1 < n && (q1 == q0 || rows + rows_of(q1) <= max_rows_)) {
+                    rows += rows_of(q1);
+                    max_rows = std::max(max_rows, rows_of(q1));
+                    if (rows_of(q1) > 0) last = q1;
+                    ++q1;
+                }
+                q1 = last + 1;
+                int32_t *const bnd_h = h_bnd_[buf] + bnd_off, *const bnd_d = bnd_all_ + bnd_off;
+                int32_t at = 0;
+                for (int q = q0; q < q1; ++q) {
+                    bnd_h[q - q0] = at;
+                    for (int32_t p : by[(size_t) gr.experts[(size_t) q]]) {
+                        map_h[(size_t) p] = (int32_t) (pos + at);
+                        tok_h[pos + at++] = p / K;
+                    }
+                }
+                bnd_h[q1 - q0] = at;
+                cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (q1 - q0 + 1) * 4, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(tok_all_ + pos, tok_h + pos, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                bnd_off += (size_t) (q1 - q0 + 1);
+                uint8_t* blobs = D.blobs + staged_stride(el) * (size_t) q0;
+                const void* const* w_gu = zero_copy ? D.w_gu + q0 : nullptr;
+                const void* const* w_dn = zero_copy ? D.w_dn + q0 : nullptr;
+                mmq::gather_q8(xq_tok_, T, tok_all_ + pos, xq1_, rows, g_.n_embd, st);
+                mmq::Product p;
+                p.w = zero_copy ? nullptr : blobs;
+                p.w_ptrs = w_gu;
+                p.type = el.gu_type;
+                p.w_rows = 2 * (int64_t) g_.n_ff_exp;
+                p.w_cols = g_.n_embd;
+                p.expert_bytes = staged_stride(el);
+                p.n = q1 - q0;
+                p.xq = xq1_;
+                p.bounds = bnd_d;
+                p.ids = ident_;
+                p.total_rows = rows;
+                p.max_rows = max_rows;
+                p.dst = gu_;
+                p.ld_dst = p.w_rows;
+                ctx_.run(p, st);
+                const mmq::ClampedTails tails = clamped_tails_of(el, w_gu, blobs, bnd_d, q1 - q0);
+                mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+                mmq::Product d;
+                d.w = zero_copy ? nullptr : (blobs + L.down_off);
+                d.w_ptrs = w_dn;
+                d.type = el.d_type;
+                d.w_rows = g_.n_embd;
+                d.w_cols = g_.n_ff_exp;
+                d.expert_bytes = staged_stride(el);
+                d.n = q1 - q0;
+                d.xq = xq2_;
+                d.bounds = bnd_d;
+                d.ids = ident_ + pos;
+                d.total_rows = rows;
+                d.max_rows = max_rows;
+                d.dst = rows_;
+                d.ld_dst = g_.n_embd;
+                ctx_.run(d, st);
+                pos += rows;
+                q0 = q1;
+            }
+            cudaEventRecord(D.done, st);
+        };
+        for (const Group& gr : early_) run(gr);
+        early_.clear();
+        // what is here fills the launches of what the file still sends: a launch leaves full, or when nothing else is ready
+        std::vector<int> ex, slot;
+        size_t u = 0;
+        while (u < used.size() || !file.empty()) {
+            free_ring(false);
+            tell_reader(false);
+            ex.clear();
+            slot.clear();
+            std::vector<std::pair<int, int>> got;
+            if (!file.empty()) {
+                const bool idle = u >= used.size();
+                if (idle && !rr_out_.empty()) free_ring(false);
+                if (!rr_.take(file, idle ? kLeastLaunch : 1, kStageExperts, idle ? 500 : 0, got)) {
+                    err = "deepseek41: short read of an expert blob";
+                    return false;
+                }
+            }
+            for (const auto& g : got) {
+                ex.push_back(g.first % NE);
+                slot.push_back(g.second);
+            }
+            for (; u < used.size() && (int) ex.size() < kStageExperts; ++u) {
+                ex.push_back(used[u]);
+                slot.push_back(-1);
+            }
+            if (ex.empty()) continue;
+            Group gr;
+            if (!stage_group(l, ex, slot, gr, err)) return false;
+            run(gr);
+        }
+        if (!finish_share(share, st, err)) return false;
+        cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
+        cudaEventRecord(h_done_[buf], st);
+        weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
+        if (tell_reader(true) && !stage_early(l + 1, err)) return false;
+        if (l == run_layers_ - 1) {
+            int64_t wanted = 0, right = 0, guesses = 0;
+            rr_.counts(wanted, right, guesses);
+            rr_.stop();
+            basalt::log::info("basalt deepseek41", "file experts of the chunk: %lld asked for, %lld read ahead of the asking, %lld guesses read",
+                              (long long) wanted, (long long) right, (long long) guesses);
+        }
+        return true;
+    }
+
     // The routed experts of one layer for a long chunk: every group of experts is staged ahead of its products, across
     // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
     // computes its share beside them.
@@ -1263,6 +1693,7 @@ private:
             }
             by[(size_t) h_ids_[e]].push_back(e);
         }
+        trace_routes(il, T, by);
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
@@ -1411,7 +1842,7 @@ private:
                 const ExpertLayer& el = m_.pack().experts[(size_t) tier_lo_ + l];
                 const uint64_t off = m_.pack().experts_range.offset + el.offset +
                                      (uint64_t) pf_list_[l][(size_t) (s - pf_base_[l])] * el.blob_bytes;
-                const bool ok = platform::pread_all(m_.experts_fd(), ring_ + (size_t) (s % ring_pieces_) * slot_, el.blob_bytes, off);
+                const bool ok = m_.read_expert(ring_ + (size_t) (s % ring_pieces_) * slot_, el.blob_bytes, off);
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 if (!ok) pf_failed_ = true;
                 done[(size_t) (s % ring_pieces_)] = 1;
@@ -1502,6 +1933,16 @@ private:
     int64_t ring_pieces_ = 0;
     std::deque<std::pair<cudaEvent_t, int64_t>> pf_out_;   // copies out of the ring in flight: event, pieces done after it
     std::vector<cudaEvent_t> pf_events_;                  // events free for reuse
+    // the guided path
+    RingReader rr_;
+    std::deque<std::pair<cudaEvent_t, std::vector<int>>> rr_out_;   // copies out of the ring in flight: event, their slots
+    std::deque<Group> early_;                 // groups of the next layer on their way before its routing
+    std::vector<Stage*> lanes_;
+    size_t lane_ = 0;
+    float *fc_logits_ = nullptr, *fc_need_ = nullptr, *h_need_ = nullptr;
+    cudaEvent_t fc_ev_ = nullptr;
+    int fc_layers_ = 0, fc_from_ = 0;         // layers the last forecast covers, from the tier's layer after fc_from_
+    bool fc_told_ = false;
     std::vector<std::vector<int32_t>> pf_idx_;
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer

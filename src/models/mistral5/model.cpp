@@ -44,6 +44,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+constexpr int64_t kLendAfter = 32768;             // positions whose cells stay out of the expert tier at the start
 // The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
@@ -416,7 +417,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
 
@@ -450,7 +451,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+    // Krater: the cells map as the conversation grows, and Session::ensure takes their room out of the tier's copies then. So the
+    // copies start in all of it past the first positions' cells. BASALT_KRATER_KV_LEND=0: beside the whole context's.
+    const char* kv_lend = std::getenv("BASALT_KRATER_KV_LEND");
+    const int64_t first = kv_lend ? std::atoll(kv_lend) : kLendAfter;
+    uint64_t later = 0;
+    if (first > 0 && first < want && slots_ == 1 && !req.diag_tier_frozen && req.gpus.cards.size() < 2)
+        later = cell_bytes(g, kv_, mtp_) * (uint64_t) (want - first);
+    if (!open_tier(req, need - later, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();

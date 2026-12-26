@@ -23,7 +23,7 @@ from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, REPLY_KEY, SHUT_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
@@ -1896,6 +1896,11 @@ class Service:
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
+                    shut = getattr(self.dialect, "thinking_shut", "")
+                    if shut and not thinking:           # the next turn is written without the empty block
+                        shut_ids = self.tok.encode(shut, parse_special=True)
+                        if ids.body.endswith(shut) if isinstance(ids, PromptText) else list(ids[-len(shut_ids):]) == shut_ids:
+                            sampling = {**(sampling or {}), SHUT_KEY: len(shut_ids)}
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev

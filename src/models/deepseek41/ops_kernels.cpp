@@ -1003,6 +1003,23 @@ public:
         }
     }
 
+    // BASALT_KRATER_DROUTES=FILE: each decode window's experts, one line "layer tokens id:weight:home ..." (home d, p or f), slot by slot.
+    void trace_window(int tl, int T) {
+        static FILE* const f = [] {
+            const char* e = std::getenv("BASALT_KRATER_DROUTES");
+            return e ? std::fopen(e, "w") : nullptr;
+        }();
+        if (!f) return;
+        const float* w = reinterpret_cast<const float*>(h_ids_ + kLookupK);
+        std::fprintf(f, "%d %d", tl, T);
+        for (int i = 0; i < T * g_.n_used; ++i) {
+            const int e = h_ids_[i];
+            const core::ExpertTier::Source src = e >= 0 && e < g_.n_expert ? tier_->locate(tl, e) : core::ExpertTier::Source{};
+            std::fprintf(f, " %d:%.3g:%c", e, disk_skip() > 0.f ? w[i] : 0.f, src.dev ? 'd' : src.pinned ? 'p' : 'f');
+        }
+        std::fputc('\n', f);
+    }
+
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
@@ -1066,6 +1083,7 @@ public:
         }
         await_ids(st, T * K);
         clk.mark(2);
+        trace_window(tl, T);
         skip_light(tl, T);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];

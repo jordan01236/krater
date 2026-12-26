@@ -33,6 +33,7 @@ using kernels::kHcSplits;
 using kernels::RouterArgs;
 using kernels::router;
 using kernels::router_select;
+using kernels::router_forecast;
 
 // ---- row norms ------------------------------------------------------------------------------------------------
 

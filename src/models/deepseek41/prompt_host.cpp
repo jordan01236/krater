@@ -47,6 +47,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
         all_stq = all_stq && is_stq;
     }
+    slot = (slot + 4095) / 4096 * 4096;   // whole pages, so an unbuffered read can land in its slot
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     share_rows = (int) ((prefillp::ahead_pairs() + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {

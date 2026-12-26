@@ -323,6 +323,7 @@ class MuseGlimmer(Dialect):
     marked_controls = FRAMING
     late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
+    thinking_shut = SHUT
     call_newlines = 0
     image_pad = IMAGE_PAD
     image_start = ""

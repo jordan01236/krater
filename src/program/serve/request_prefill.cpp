@@ -50,7 +50,9 @@ Flow Request::read_prompt() {
     // always the same header or the thinking of this reply - so that checkpoint is the one it reuses.
     // The ids past `reply=N` are the reply this request continues (a thinking budget closed, the reply goes on): no turn
     // begins in them, and a checkpoint there would push out the turn boundary the next turn of the chat needs.
-    const int64_t turn_end = req_reply > 0 && req_reply < n ? req_reply : n;
+    // An empty thinking block at the prompt's end (shut=K) is not in the next turn's history either.
+    const int64_t reply_from = req_reply > 0 && req_reply < n ? req_reply : n;
+    const int64_t turn_end = req_shut < reply_from ? reply_from - req_shut : reply_from;
     turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                                           turn_checkpoint_at_last_token())
                                           : -1;

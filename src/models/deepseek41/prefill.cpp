@@ -783,6 +783,7 @@ private:
                 }
                 if (cd.ffn) {
                     cd.ffn->prepare_routed(il, Tf, cd.ids, st);
+                    cd.ffn->forecast(il, Tf, nx, embd != nullptr, st);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

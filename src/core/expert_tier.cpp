@@ -243,8 +243,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_reserve, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
+                std::min(core::file_cache_keep(ram_avail, ram_reserve, true,
+                                               (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
+                         s_.file_cache_cap),
                 hm.available - hm.pinnable);
             // On unified memory, reserve.homes is already left free in the same pool for prompts/page cache; only keep
             // any file-cache requirement beyond reserve.homes.

@@ -92,6 +92,10 @@ public:
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     int experts_fd() const { return experts_fd_; }
+    /// `bytes` of the pack at `off` into `dst`, around the OS file cache where the file system allows it: a prompt reads
+    /// tens of GB of experts once each, and through the cache every one of them pushes other pages out. Any thread.
+    bool read_expert(uint8_t* dst, uint64_t bytes, uint64_t off) const;
+    bool reads_unbuffered() const { return direct_fd_ >= 0; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
     const std::string& diag_dump() const { return diag_dump_; }
@@ -217,6 +221,7 @@ private:
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;
+    int direct_fd_ = -1;   // the same file unbuffered; -1 where the file system refuses it
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
 };

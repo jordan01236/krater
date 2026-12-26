@@ -75,6 +75,7 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    uint64_t file_cache_cap = UINT64_MAX;   ///< most RAM left to the OS file cache: less when nothing reads experts through it
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;

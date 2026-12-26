@@ -164,6 +164,7 @@ class Mistral5(Dialect):
     stop_texts = (EOS,)
     reasoning_close = THINK_END
     reasoning_ban = THINK
+    thinking_shut = THINK + THINK_END
     call_newlines = 0
     image_pad, image_start = IMAGE, ""
     in_engine_vision = True

@@ -16,7 +16,7 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
-from serve.prompt import REPLY_KEY
+from serve.prompt import REPLY_KEY, SHUT_KEY
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -1698,6 +1698,7 @@ class RestartRaces(unittest.TestCase):
         from serve.engine.process import ProcessEngine
         self.assertIn(" reply=37", ProcessEngine.sampling_keys({REPLY_KEY: 37}))
         self.assertNotIn("reply=", ProcessEngine.sampling_keys({}))
+        self.assertIn(" shut=2", ProcessEngine.sampling_keys({SHUT_KEY: 2}))
 
 
 class ConcurrencyLifecycleResources(unittest.TestCase):

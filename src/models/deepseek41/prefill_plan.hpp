@@ -16,7 +16,11 @@ constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
+#if defined(BASALT_BACKEND_HIP)
+constexpr uint64_t kMargin = 512ull << 20;         // left free after a long prompt's workspaces; on 16 GB the other half decides between chunks of 4096 and 8192
+#else
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+#endif
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much

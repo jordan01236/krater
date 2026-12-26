@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::deepseek41 {
 
@@ -123,6 +124,33 @@ DsModel::~DsModel() {
     }
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
+    if (direct_fd_ >= 0) platform::close_fd(direct_fd_);
+}
+
+bool DsModel::read_expert(uint8_t* dst, uint64_t bytes, uint64_t off) const {
+    constexpr uint64_t kPage = 4096;
+    if (direct_fd_ < 0) return platform::pread_all(experts_fd_, dst, bytes, off);
+    if (off % kPage == 0 && reinterpret_cast<uintptr_t>(dst) % kPage == 0) {
+        const uint64_t whole = bytes / kPage * kPage;
+        if (platform::pread_all(direct_fd_, dst, whole, off))
+            return whole == bytes || platform::pread_all(experts_fd_, dst + whole, bytes - whole, off + whole);
+        return platform::pread_all(experts_fd_, dst, bytes, off);
+    }
+    // whole pages around the bytes land in a buffer of the thread's own, a piece at a time so the copy stays in the L2 cache
+    constexpr uint64_t kPiece = 1u << 20;
+    struct Buffer {
+        uint8_t* p = (uint8_t*) platform::alloc_aligned(kPiece, kPage);
+        ~Buffer() { platform::free_aligned(p); }
+    };
+    thread_local Buffer buf;
+    if (!buf.p) return platform::pread_all(experts_fd_, dst, bytes, off);
+    for (uint64_t at = off / kPage * kPage; at < off + bytes; at += kPiece) {
+        const uint64_t lo = std::max(at, off), hi = std::min(at + kPiece, off + bytes);
+        const uint64_t len = (hi - at + kPage - 1) / kPage * kPage;
+        if (platform::pread_all(direct_fd_, buf.p, len, at)) std::memcpy(dst + (lo - off), buf.p + (lo - at), hi - lo);
+        else if (!platform::pread_all(experts_fd_, dst + (lo - off), hi - lo, lo)) return false;
+    }
+    return true;
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
@@ -241,6 +269,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.path = path_;
     s.fd = experts_fd();
+    if (reads_unbuffered()) {   // neither the tier nor a prompt reads experts through the file cache: it holds the Engram rows
+        const char* e = std::getenv("BASALT_KRATER_FILE_CACHE_MIB");
+        s.file_cache_cap = (uint64_t) (e ? std::max(0, std::atoi(e)) : 1536) << 20;
+    }
     s.range = pack_.experts_range;
     if (cards() == 1) {
         s.gpus = gpus_;
@@ -702,6 +734,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(path_);
     experts_fd_ = platform::open_fd_utf8(path_);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+#if defined(__linux__)
+    if (const char* e = std::getenv("BASALT_KRATER_DIRECT"); !e || std::atoi(e) != 0) direct_fd_ = platform::open_unbuffered(experts_fd_);
+#endif
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
