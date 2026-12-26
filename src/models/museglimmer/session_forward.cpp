@@ -126,6 +126,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     stage_time(nullptr, stream_);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    bk::output_edit(x.x, nullptr, m_.embd_edit(), rows, E, g_.rms_eps, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     stage_time("a embedding", stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
@@ -182,6 +183,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         stage_time(s.window > 0 ? "d attn window" : "e attn global", st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        bk::output_edit(x.tmp, nullptr, w.edit_attn, rows, E, -1.f, st);
         stage_time("f o", st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
@@ -208,6 +210,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        bk::output_edit(x.mlp, nullptr, w.edit_ffn, rows, E, -1.f, st);
         stage_time("i down", st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;

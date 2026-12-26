@@ -468,6 +468,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 look("mlp", w.upd, (int64_t) rows * E);
                 STAGE("F mlp");
             }
+            bk::output_edit(w.upd, nullptr, b.edit_ffn, rows, E, -1.f, stream_);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
@@ -529,6 +530,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr, small_done);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, small_done);
         look("mixer", w.upd, (int64_t) rows * E);
+        bk::output_edit(w.upd, nullptr, b.edit_mix, rows, E, -1.f, stream_);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -556,6 +558,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             look("expert rows", w.ex_rows, (int64_t) rows * g_.n_used * g_.n_latent);
             look("experts", w.routed, (int64_t) rows * E);
         }
+        bk::output_edit(w.upd, w.routed, b.edit_ffn, rows, E, -1.f, stream_);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

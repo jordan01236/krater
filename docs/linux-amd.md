@@ -38,6 +38,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_BACKEND=HIP -DB
   on the CPU.
 - **CPUs without AVX-512:** the MXFP4 column kernel has an AVX2 version.
 
+## Output edits (Mistral 5 Nano, Muse Glimmer)
+
+A low-rank edit W' = W - B diag(s) B^T W of every matrix that writes the residual stream is the same as y' = y - B diag(s) B^T y on what
+those matrices write. `BASALT_KRATER_EDIT=FILE` does that while the model runs: the pack stays as it is, nothing is quantized again, and
+one pack serves with and without the edit. `tools/convert/output_edit.py` writes the file from a published edit (`B.<block>`, `s.<block>`)
+or from a rank-1 LoRA whose A is -b^T W. It covers every row the model reads or writes, prompts and batch windows too; the drafters are
+left alone, as the model checks their drafts. Saved conversations of an edited model are kept apart from the plain model's.
+`GET /lora-adapters` lists the edit as llama.cpp lists its adapters. One card only; other models refuse to start with it.
+
 ## Settings for DeepSeek with experts on the SSD
 
 | Variable | Effect |

@@ -3,6 +3,7 @@
 // head), the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
 
+#include "basalt/kernels/output_edit.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -37,6 +38,7 @@ struct Mat {
 };
 
 struct LayerWeights {
+    basalt::kernels::EditSite edit_attn, edit_ffn;   ///< Krater: directions taken out of what the attention / the MLP write
     LayerShape sh;
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
@@ -74,6 +76,7 @@ public:
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
+    const basalt::kernels::EditSite& embd_edit() const { return embd_edit_; }   ///< Krater: the same of the embedded tokens
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
@@ -116,6 +119,8 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
+    bool output_edit(std::string& err);   // Krater: BASALT_KRATER_EDIT (core/output_edit_file.hpp)
+    basalt::kernels::EditSite embd_edit_;
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;

@@ -11,6 +11,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/output_edit_file.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -275,12 +277,40 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
            mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 
+// Krater: the output edit's directions to the card, each site's to the block that writes it.
+bool Mistral5Model::output_edit(std::string& err) {
+    const std::string path = core::output_edit_path();
+    if (path.empty()) return true;
+    core::OutputEditFile f;
+    if (!core::read_output_edit(path, "mistral5", pack_.geo.n_embd, f, err)) return false;
+    size_t used = 0;
+    const auto take = [&](const std::string& site, basalt::kernels::EditSite& to) {
+        const auto it = f.sites.find(site);
+        if (it == f.sites.end()) return true;
+        const std::vector<float>& v = it->second.v;
+        float* p = static_cast<float*>(device_buf(v.size() * 4));
+        if (!p || core::device_copy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        to = {p, it->second.rank};
+        ++used;
+        return true;
+    };
+    bool ok = true;
+    for (BlockWeights& w : blocks_) {
+        const std::string b = "blk." + std::to_string(w.b.layer) + ".";
+        ok = ok && (w.b.kind == Kind::Mlp || take(b + "attn", w.edit_mix)) && ((w.b.kind != Kind::Mlp && w.b.moe < 0) || take(b + "ffn", w.edit_ffn));
+    }
+    if (!ok) return err = "out of device memory for the output edit", false;
+    if (used != f.sites.size()) return err = "output edit " + path + ": it names blocks this model does not have", false;
+    basalt::log::info("basalt mistral5", "output edit: %s, %zu places", path.c_str(), used);
+    return true;
+}
+
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                   std::vector<std::unique_ptr<model::ModelSession>>&) {
     // Krater: the kernels' code goes to the card first, while it is empty and quiet (core/code_unit.hpp). BASALT_KRATER_CODE=0: at
     // each file's first launch, as HIP does it.
     if (const char* v = std::getenv("BASALT_KRATER_CODE"); v == nullptr || *v != '0')
-        core::CodeCheck::get().load({"moe_mxfp8", "elementwise", "expert_plan", "router", "row_norm", "native_mmvq_mx", "native_bf16", "mx_screen", "mxfp4_col", "ops", "sdsa", "moe_ring", "streams"});
+        core::CodeCheck::get().load({"moe_mxfp8", "elementwise", "expert_plan", "router", "row_norm", "native_mmvq_mx", "native_bf16", "mx_screen", "mxfp4_col", "ops", "sdsa", "moe_ring", "streams", "output_edit"});
     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
     std::string err;
     const std::string& path = req.paths.front();
@@ -375,6 +405,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
+    if (!output_edit(err)) return fail(err);
     // the MTP block: drafts with --spec 2 or more
     if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_;

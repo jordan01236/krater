@@ -1072,7 +1072,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 basalt_mark_hip_sources(src/core/device.cu src/core/pinned.cu src/core/region_copy.cu)
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/krater_wait.cpp src/core/mxfp4_rows_to_cols.cpp src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/krater_wait.cpp src/core/mxfp4_rows_to_cols.cpp src/core/output_edit_file.cpp src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -1163,6 +1163,7 @@ set(_basalt_kernel_cu_srcs
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
+                        src/kernels/cuda/output_edit.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu

@@ -12,6 +12,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/output_edit_file.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -290,6 +291,36 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
 }
 
+// Krater: the output edit's directions to the card, each site's to the block that writes it.
+bool MuseGlimmerModel::output_edit(std::string& err) {
+    const std::string path = core::output_edit_path();
+    if (path.empty()) return true;
+    core::OutputEditFile f;
+    if (!core::read_output_edit(path, "museglimmer", pack_.geo.n_embd, f, err)) return false;
+    size_t used = 0;
+    const auto take = [&](const std::string& site, basalt::kernels::EditSite& to) {
+        const auto it = f.sites.find(site);
+        if (it == f.sites.end()) return true;
+        const std::vector<float>& v = it->second.v;
+        float* p = static_cast<float*>(device_buf(v.size() * 4));
+        if (!p || core::device_copy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        to = {p, it->second.rank};
+        ++used;
+        return true;
+    };
+    bool ok = true;
+    if (cut_.split()) return err = "an output edit runs on one card", false;
+    ok = take("embd", embd_edit_);
+    for (int l = 0; l < pack_.geo.n_layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        ok = ok && take(b + "attn", layers_[(size_t) l].edit_attn) && take(b + "ffn", layers_[(size_t) l].edit_ffn);
+    }
+    if (!ok) return err = "out of device memory for the output edit", false;
+    if (used != f.sites.size()) return err = "output edit " + path + ": it names blocks this model does not have", false;
+    basalt::log::info("basalt museglimmer", "output edit: %s, %zu places", path.c_str(), used);
+    return true;
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -387,6 +418,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     load_dev_ = device_;
+    if (!output_edit(err)) return fail(err);
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the

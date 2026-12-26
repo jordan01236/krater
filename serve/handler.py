@@ -684,6 +684,10 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/lora-adapters":   # llama.cpp's list of what is applied to the model: the output edit (Krater)
+                if self._authorized():
+                    edit = os.environ.get("BASALT_KRATER_EDIT")
+                    self._json(200, [{"id": 0, "path": edit, "scale": 1.0}] if edit else [])
             elif path == "/slots":
                 if self._authorized():
                     shown = router.shown()

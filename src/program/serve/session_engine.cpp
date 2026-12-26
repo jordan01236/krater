@@ -13,6 +13,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/output_edit_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -57,6 +58,10 @@ public:
           sessions_(std::move(started.sessions)) {}
 
     int init_before_input() override {
+        if (const std::string edit = basalt::core::output_edit_path(), arch = model_.desc().arch; !edit.empty() && arch != "mistral5" && arch != "museglimmer") {
+            basalt::log::error("basalt serve", "BASALT_KRATER_EDIT: %s takes no output edit", arch.c_str());
+            return 1;
+        }
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
             return 1;
@@ -82,8 +87,9 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-            const uint64_t identity = basalt::core::conversation_store_hash_file(
-                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+            uint64_t seed = basalt::core::conversation_store_hash(text.data(), text.size(), 1);
+            if (const std::string edit = basalt::core::output_edit_path(); !edit.empty()) seed = basalt::core::conversation_store_hash_file(edit, seed);
+            const uint64_t identity = basalt::core::conversation_store_hash_file(o.model, seed);
             std::string de;
             disk.set_row_cells(session().disk_row_cells());
             if (o.prompt_cache <= 0) {

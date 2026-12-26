@@ -3,6 +3,7 @@
 // mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
 #pragma once
 
+#include "basalt/kernels/output_edit.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/card_check.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -70,6 +71,7 @@ struct BlockWeights {
     SdsaWeights sdsa;
     Mx8 up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
+    basalt::kernels::EditSite edit_mix, edit_ffn;   ///< Krater: directions taken out of what the mixer / the MLP and the experts write
 };
 /// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
 /// routed and shared experts, and its final norm before the model's head.
@@ -176,6 +178,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    bool output_edit(std::string& err);   // Krater: BASALT_KRATER_EDIT (core/output_edit_file.hpp)
     bool draft_vocab(std::string& err);
     bool mtp_weights(const std::string& path, std::string& err);   // Krater: a retrained block over the pack's
     std::string mtp_file_;
