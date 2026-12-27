@@ -3,7 +3,7 @@
 #   krater/start.sh qwen4|mistral|glimmer|glimmer-original|glimmer-16gb|qwen4-uncensored [more server options]
 #   krater/start.sh /path/to/a.basalt [more server options]        any other pack
 # env: PORT (8085), HOST (127.0.0.1; 0.0.0.0 = the whole network, then also give --api-key), CTX (context, default 262144; glimmer-16gb 196608),
-#      MODELS (where models.py put the files), DEVICE (which card), ROCM, EDIT (a file of tools/convert/output_edit.py)
+#      MODELS (where models.py put the files), DEVICE (which card), ROCM, EDIT (a file of tools/convert/output_edit.py or tensor_swap.py)
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/linux-env.sh"
 name=${1:-}; [ -n "$name" ] || { sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 1; }

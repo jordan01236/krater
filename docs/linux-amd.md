@@ -72,6 +72,11 @@ or from a rank-1 LoRA whose A is -b^T W. It covers every row the model reads or 
 left alone, as the model checks their drafts. Saved conversations of an edited model are kept apart from the plain model's.
 `GET /lora-adapters` lists the edit as llama.cpp lists its adapters. One card only; other models refuse to start with it.
 
+DeepSeek-V4.1 takes a **tensor swap** through the same variable instead: whole tensors read from the file in place of the pack's (all
+but the experts, the token embedding and the Engram table), of the same type and shape. An edited model that changes 82 tensors is then a
+1.7 GB file beside the pack instead of a second pack of 258 GB, at the same speed. `tools/convert/tensor_swap.py` writes it from the edited
+GGUF's shards.
+
 ## Settings for DeepSeek with experts on the SSD
 
 | Variable | Effect |

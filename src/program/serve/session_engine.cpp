@@ -58,7 +58,7 @@ public:
           sessions_(std::move(started.sessions)) {}
 
     int init_before_input() override {
-        if (const std::string edit = basalt::core::output_edit_path(), arch = model_.desc().arch; !edit.empty() && arch != "mistral5" && arch != "museglimmer") {
+        if (const std::string edit = basalt::core::output_edit_path(), arch = model_.desc().arch; !edit.empty() && arch != "mistral5" && arch != "museglimmer" && arch != "deepseek41") {
             basalt::log::error("basalt serve", "BASALT_KRATER_EDIT: %s takes no output edit", arch.c_str());
             return 1;
         }

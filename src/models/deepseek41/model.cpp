@@ -1,6 +1,7 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/output_edit_file.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -157,6 +158,22 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
+    // Krater: BASALT_KRATER_EDIT, tensors read from a file of their own instead of the pack's (core/output_edit_file.hpp)
+    core::TensorSwapFile swap;
+    int swap_file = -1;
+    if (const std::string path = core::output_edit_path(); !path.empty()) {
+        if (!core::read_tensor_swap(path, "deepseek41", swap, err)) return false;
+        for (const auto& [name, e] : swap.tensors) {
+            const TensorRef* t = pack_.find(name);
+            if (!t || name == "token_embd.weight" || name == "per_layer_token_embd.weight" || t->type != e.type || t->bytes != e.bytes ||
+                t->shape != e.shape) {
+                err = "tensor swap " + path + ": " + name + " is not a tensor this pack puts on the card, or of another type or shape";
+                return false;
+            }
+        }
+        swap_file = plan.file(path);
+        basalt::log::info("basalt deepseek41", "%zu tensors from %s", swap.tensors.size(), path.c_str());
+    }
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -178,8 +195,9 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             return false;
         }
         core::LoadItem it;
-        it.file = dense_file;
-        it.off = t.offset;
+        const auto other = swap.tensors.find(name);
+        it.file = other == swap.tensors.end() ? dense_file : swap_file;
+        it.off = other == swap.tensors.end() ? t.offset : other->second.offset;
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;

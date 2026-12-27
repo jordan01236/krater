@@ -68,4 +68,42 @@ bool read_output_edit(const std::string& path, const std::string& arch, int widt
     return true;
 }
 
+bool read_tensor_swap(const std::string& path, const std::string& arch, TensorSwapFile& out, std::string& err) {
+    out = {};
+    const auto bad = [&](const std::string& why) { return err = "tensor swap " + path + ": " + why, false; };
+    const FileRange file(path);
+    const uint64_t size = file.exists() ? file.size() : 0;
+    uint64_t n = 0;
+    std::string why;
+    if (size < 8 || !read_range_at(file, 0, &n, 8, why)) return bad("cannot be read");
+    if (n > size - 8 || n > (64u << 20)) return bad("no safetensors header");
+    std::vector<char> head((size_t) n);
+    if (!read_range_at(file, 8, head.data(), n, why)) return bad(why);
+    Json j;
+    if (!parse_json(head.data(), head.size(), j, why) || !j.is_object()) return bad("a header that does not parse: " + why);
+    const Json* meta = j.get("__metadata__");
+    const Json* a = meta ? meta->get("arch") : nullptr;
+    const Json* form = meta ? meta->get("format") : nullptr;
+    if (!form || form->s != "basalt tensor swap v1" || !a) return bad("not a tensor swap");
+    if (a->s != arch) return bad("made for " + a->s + ", this model is " + arch);
+    const uint64_t have = size - 8 - n;
+    for (const auto& [name, t] : j.members) {
+        if (name == "__metadata__") continue;
+        const Json* ty = t.get("type");
+        const Json* sh = t.get("dims");
+        const Json* o = t.get("data_offsets");
+        if (!ty || !sh || sh->items.empty() || !o || o->items.size() != 2) return bad(name + " lacks its type, dims or place");
+        const uint64_t b = o->items[0].u64(), e = o->items[1].u64();
+        if (b >= e || e > have) return bad(name + " lies outside the file");
+        TensorSwapFile::Entry x;
+        x.type = (int) ty->i64();
+        for (const Json& d : sh->items) x.shape.push_back(d.u64());
+        x.offset = 8 + n + b;
+        x.bytes = e - b;
+        out.tensors.emplace(name, std::move(x));
+    }
+    if (out.tensors.empty()) return bad("no tensors");
+    return true;
+}
+
 }  // namespace basalt::core
