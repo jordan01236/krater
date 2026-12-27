@@ -1,8 +1,19 @@
 # AGENTS.md
 
-Krater is a fork of Caldera (AMD port of Basalt) optimized for the RX 7900 XTX (`gfx1100`, 24 GB) on Windows 11, with HIP from the ROCm SDK 7.10.0 wheels. Start with [README.md](README.md). The pages in `docs/` are upstream's; where they disagree with README.md or krater/SETUP.md, those two win.
+Krater is a fork of Caldera (AMD port of Basalt), made for the RX 7900 XTX (`gfx1100`, 24 GB) on Windows 11 with HIP from the ROCm SDK 7.10.0 wheels. **This branch (`rdna4`) runs it on Linux**, on RX 7000 and RX 9000 cards, with the 7.13.0 wheels. Start with [README.md](README.md). The pages in `docs/` are upstream's; where they disagree with README.md or the setup guides in `krater/`, those win.
 
-## If the user wants Krater set up
+## Setting it up on Linux
+
+Follow [krater/SETUP-LINUX.md](krater/SETUP-LINUX.md). In short:
+
+1. **Check the PC first:** the card (`gfx1100`-`gfx1102`, `gfx1200`, `gfx1201`) and its memory, RAM, free disk space (15 GB plus the model), Python 3.12+, `cmake`, `ninja`, `g++`, and that the user may open `/dev/kfd`. Ask before you use `sudo`.
+2. **Ask which model.** 16 GB cards: `qwen4`, `mistral` (64 GB RAM), `glimmer-16gb` (RX 9000). 20 GB and more: also `glimmer-original`. `glimmer` and `qwen4-uncensored` are uncensored versions, and Mistral has its own license: say so.
+3. `krater/install.sh` (13 GB of downloads, then some minutes of compiling: in the background, with a generous timeout; `JOBS=6` on a PC short of memory).
+4. `.venv/bin/python krater/models.py --plain qwen4` (tens of GB: background as well).
+5. `krater/start.sh qwen4` keeps running: background, or a terminal of its own. It is ready when `/health` says `ok` with `"loaded": true`.
+6. **Verify** with `.venv/bin/python krater/bench.py qwen4` and compare with the table in README.md. Report the measured values.
+
+## Setting it up on Windows
 
 Follow [krater/SETUP.md](krater/SETUP.md) step by step. In short:
 
@@ -14,7 +25,7 @@ Follow [krater/SETUP.md](krater/SETUP.md) step by step. In short:
 6. **Before the model loads, ask the user to close browser, chat apps and games.** If the server prints "experts fit in VRAM, so writing is slower", stop it, free video memory and start it again. **Verify** with `.venv\Scripts\python.exe krater\bench.py qwen4-128k` and compare with the table in SETUP.md. The number hidden in the long prompt must be found. Report the measured values, not the documented ones.
 7. Connect the user's client: base URL `http://127.0.0.1:8085/v1`, any key, model `qwen4-128k`. For pi, merge `krater/pi-models.example.json` into the existing file; do not overwrite it.
 
-On another GPU or on Linux, tell the user that Krater was not made for it and point to [Caldera](https://github.com/yassinsolim/caldera).
+For Windows, point the user to the original, [syntstar/krater](https://github.com/syntstar/krater): this branch was not tested there.
 
 ## Rules for this card
 

@@ -1,9 +1,10 @@
 """Download the models Krater was tuned on, build its drafters, check every file and write krater/config.json.
 
-    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer] [qwen4-uncensored]
+    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer] [glimmer-original] [glimmer-16gb] [qwen4-uncensored]
         [--models DIR]      where the model files go (default: models\\ in this repository)
         [--port 8085]       port written to the config
         [--no-hash]         skip the SHA-256 checks of files that are already there
+        [--plain]           Qwen4 with the drafter its pack comes with: no merged copy, half the disk space (krater/start.sh takes either)
 
 Sources are pinned to the exact Hugging Face revisions used for the benchmarks. A second run downloads nothing that is
 already there. The config lists every model found in DIR, so models can be added one at a time.
@@ -29,11 +30,18 @@ PACKS = {
     "glimmer": ("L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt", "7a76cb63845bf6b93fea1a45476dec3cf44d18c1",
                 "Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt", 19307681320,
                 "701c8a5589af114b01a430cfc47d290a4d06b0a90427db566b431a96e5f5b9af"),
+    "glimmer-original": ("jesdga/Muse-Glimmer-1.5-Basalt", "cc9927ff66a17699b784c3840ca2537e61a841d3",
+                         "Muse-Glimmer-1.5-30B-NVFP4.basalt", 19307681408,
+                         "81e22de281e86879333edc91f5a0b1c9e0bbd98c58f9a6da013921260cab385e"),
     "qwen4-uncensored": ("Delamain21/Qwen4-35B-A3B-Uncensored-Heretic-v3-NVFP4-Basalt",
                          "980382d2e7966d51293b9203a314ca99e92a7a09",
                          "Qwen4-35B-A3B-Uncensored-Heretic-v3-NVFP4.basalt", 44624659673,
                          "7d0334d1168797fa8bd3431ed785814d078e9229da99906251ed3a465fc119bc"),
 }
+# "glimmer-16gb" is made here from two files: the blocks of a 3-bit GGUF in the frame of the 4-bit pack (drafter, image encoder)
+GLIMMER_16GB = ("unsloth/Muse-Glimmer-1.5-30B-GGUF", "3fd47b689ebdc2e160b537717cae869a85e1811a",
+                "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf", 13124419872,
+                "918bf98a2073289dae48e07bfcd3de764140a68ae1fda41e472cc99328ad4de1")
 # the Qwen4 drafter: repository, revision, weight in the average, sha256 of model.safetensors (the first gives the layout)
 QWEN4_DRAFTERS = [
     ("quant-mind/Qwen4-35B-A3B-Dflash2-Uncensored-Agent", "f262c6699cda57acbd9230e90fd079b458ce2e50", 0.33,
@@ -59,6 +67,7 @@ PRESETS = {   # what is served from which file; "-busy" leaves more VRAM to a de
               "qwen4-128k-busy": {"kv": "int8", **K128, "vram-reserve-mib": 1500}},
     "mistral": {"mistral5-nano-128k": {**K128, "stall-seconds": 300}, "mistral5-nano-256k": {**K256, "stall-seconds": 300}},
     "glimmer": {"glimmer-128k": {**K128, **GLIMMER}, "glimmer-256k": {**K256, **GLIMMER}},
+    "glimmer-original": {"glimmer-original-128k": {**K128, **GLIMMER}, "glimmer-original-256k": {**K256, **GLIMMER}},
     "qwen4-uncensored": {"qwen4-uncensored-128k": {"kv": "int8", **K128}, "qwen4-uncensored-256k": {"kv": "nvfp4", **K256}},
 }
 
@@ -114,7 +123,7 @@ def qwen4_drafter(work: Path, verify: bool) -> Path:
     return out
 
 
-def setup(key: str, models: Path, verify: bool) -> None:
+def setup(key: str, models: Path, verify: bool, plain: bool = False) -> None:
     repo, revision, name, size, digest = PACKS[key]
     print(f"{key}:", flush=True)
     if key.startswith("qwen4") and with_drafter(models / name).exists():
@@ -122,7 +131,9 @@ def setup(key: str, models: Path, verify: bool) -> None:
         return
     pack = fetch(repo, revision, name, models, digest, size, verify)
     work = models / "drafters"
-    if key.startswith("qwen4"):
+    if plain and key.startswith("qwen4"):
+        print("  ready")
+    elif key.startswith("qwen4"):
         drafter = qwen4_drafter(work, verify)
         need_space(models, size)
         out = with_drafter(pack)
@@ -144,11 +155,29 @@ def setup(key: str, models: Path, verify: bool) -> None:
         print("  ready")
 
 
-def write_config(models: Path, port: int) -> Path:
+def glimmer_16gb(models: Path, verify: bool) -> None:
+    print("glimmer-16gb:", flush=True)
+    out = models / (Path(GLIMMER_16GB[2]).stem + ".basalt")
+    if not out.exists():
+        repo, revision, name, size, digest = PACKS["glimmer-original"]
+        base = fetch(repo, revision, name, models, digest, size, verify)
+        repo, revision, name, size, digest = GLIMMER_16GB
+        blocks = fetch(repo, revision, name, models, digest, size, verify)
+        need_space(models, 17 << 30)
+        print(f"  writing {out.name}", flush=True)
+        part = out.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        subprocess.run([sys.executable, str(REPO / "tools/convert/museglimmer_gguf.py"), str(base), str(blocks), str(part), "--go"], check=True)
+        part.rename(out)
+        print(f"  {base.name} and {blocks.name} are no longer needed; delete them to get 32 GB back.")
+    print("  ready. RX 9000 only: krater/start.sh glimmer-16gb")
+
+
+def write_config(models: Path, port: int, plain: bool = False) -> Path:
     entries = []
     for key, presets in PRESETS.items():
         pack = models / PACKS[key][2]
-        if key.startswith("qwen4"):
+        if key.startswith("qwen4") and not (plain and not with_drafter(pack).exists()):
             pack = with_drafter(pack)
         if not pack.exists() or (key == "mistral" and not Path(str(pack) + ".mtp").exists()):
             continue
@@ -165,13 +194,17 @@ def write_config(models: Path, port: int) -> Path:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("names", nargs="+", choices=list(PACKS), metavar="MODEL", help=", ".join(PACKS))
+    ap.add_argument("names", nargs="+", choices=[*PACKS, "glimmer-16gb"], metavar="MODEL", help=", ".join([*PACKS, "glimmer-16gb"]))
     ap.add_argument("--models", type=Path, default=REPO / "models")
     ap.add_argument("--port", type=int, default=8085)
     ap.add_argument("--no-hash", action="store_true")
+    ap.add_argument("--plain", action="store_true")
     a = ap.parse_args()
     a.models = a.models.resolve()
     a.models.mkdir(parents=True, exist_ok=True)
     for n in dict.fromkeys(a.names):
-        setup(n, a.models, not a.no_hash)
-    write_config(a.models, a.port)
+        if n == "glimmer-16gb":
+            glimmer_16gb(a.models, not a.no_hash)
+        else:
+            setup(n, a.models, not a.no_hash, a.plain)
+    write_config(a.models, a.port, a.plain)
