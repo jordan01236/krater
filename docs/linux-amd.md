@@ -44,6 +44,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_BACKEND=HIP -DB
 - **Glimmer's prompt kernels kept their operands in scratch memory:** arrays that a lambda captured by reference were written to and read
   from video memory at every step. Out of it, Glimmer reads 7 to 10% faster on the RX 7900 XT. Worth a look in any HIP kernel:
   `llvm-readelf --notes` on the code object, `.private_segment_fixed_size` should be 0 in a hot one.
+- **Prompt products of Q4_K, Q5_K, Q5_1, Q8_0, IQ2_XXS and IQ3_XXS (`mmq`):** the same flaw from another side: all of a tile's scales were
+  loaded at once, more than a thread's registers hold. They now come a group at a time: 1.4 to 6 times the speed from 64 rows on, on both
+  cards, and the same bits. DeepSeek reads 25% faster on the RX 9070 XT.
 - **CPUs without AVX-512:** the MXFP4 column kernel has an AVX2 version.
 
 ## Glimmer on 16 GB: a GGUF's own blocks
@@ -94,10 +97,10 @@ Ryzen 7 5700X machine on PCIe 3.0 x16. Reading depends on the prompt's length.
 | Mistral 5 Nano MXFP4 | 119-127 | 2,580-3,280 / 3,160-4,130 | 107-119 | 1,900-2,340 / 2,940-3,070 |
 | Muse Glimmer 1.5 30B NVFP4 | | | 97-122 | 1,210-1,345 / 1,180-1,290 |
 | Muse Glimmer 1.5 30B UD-IQ3_XXS | 90-99 | 1,650 / 1,690 (1,180 at 148K) | | |
-| DeepSeek-V4.1-Flash IQ2_XXS, `BUS=1` and `DISK_SKIP=0.2` | 31-33 | 441-483 / 836-883 | | |
+| DeepSeek-V4.1-Flash IQ2_XXS, `BUS=1` and `DISK_SKIP=0.2` | 28-39 | 372-386 / 968-977 | | |
 
-DeepSeek's prompt speed is set by the SSD (6.9 GB/s). Source code reads slower than plain text, as it asks for more
-different experts: 583 at 8K and 755 at 18K, against 609-653 at 9-10K and 836-883 at 26-28K. All models run with the 7.13 wheels alone; on the RX 7900 XT some of
+DeepSeek read a text with much source code, which asks for more different experts than prose: 372-386 at 4K, 700-707 at 8K and 968-977
+at 28K tokens. Most of what is left is waiting for the SSD (6.9 GB/s). All models run with the 7.13 wheels alone; on the RX 7900 XT some of
 Glimmer's and Nano's figures come from the 7.0.2 runtime, which is as fast.
 
 ## Known

@@ -38,7 +38,7 @@ Tokens per second, one request at a time, measured on this branch. Writing depen
 | Mistral 5 Nano 95B-A7B, 4-bit | 119-127 | 2,600-4,100 | 107-119 | 1,900-3,100 |
 | Muse Glimmer 1.5 30B, 4-bit | does not fit | | 97-122 | 1,180-1,340 |
 | Muse Glimmer 1.5 30B, 3-bit | 90-99 | 1,650-1,690 | RX 9000 only | |
-| DeepSeek-V4.1-Flash, 2-bit, experts on an SSD | 31-33 | 440-880 | not measured | |
+| DeepSeek-V4.1-Flash, 2-bit, experts on an SSD | 28-39 | 370-980 | not measured | |
 
 What changed in the engine, and every switch: [docs/linux-amd.md](docs/linux-amd.md).
 
