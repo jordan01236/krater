@@ -34,6 +34,10 @@ using U1A = uint32_t __attribute__((aligned(2)));
 using G4 = const __attribute__((address_space(1))) U4A;
 using G1 = const __attribute__((address_space(1))) U1A;
 using G16 = const __attribute__((address_space(1))) uint16_t;
+using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+struct V8 {
+    u32x4 a, b;
+};
 struct V4 {
     uint32_t v[4];
 };
@@ -287,9 +291,9 @@ template <bool GLU>
 __global__ void __launch_bounds__(kThreads) gg_prompt_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ w2,
                                                             int tokens, int n_out, int K, float inv, float out_f, float* __restrict__ y,
                                                             uint16_t* __restrict__ hh, int64_t ld, int group) {
-#if defined(BASALT_HIP_KR)
-    __shared__ __align__(16) uint4 sa[128][8];
-    __shared__ __align__(16) uint4 sw[128][8];
+#if defined(BASALT_HIP_GFX12)
+    __shared__ __align__(16) u32x4 sa[128][8];
+    __shared__ __align__(16) u32x4 sw[128][8];
     constexpr int kRowsB = GLU ? 64 : 128;
     const int nx = (int) gridDim.x, ny = (int) gridDim.y, lin = (int) (blockIdx.y * gridDim.x + blockIdx.x);
     const int gi = lin / (group * nx), y0 = gi * group, gy = min(ny - y0, group), rem = lin - gi * group * nx;
@@ -305,28 +309,25 @@ __global__ void __launch_bounds__(kThreads) gg_prompt_kernel(const uint16_t* __r
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint4 u[8];
-    const auto load = [&](int k) {
-        const uint4 *a = reinterpret_cast<const uint4*>(pa + 64 * k), *b = reinterpret_cast<const uint4*>(pb + 64 * k);
-        const uint4 *c = reinterpret_cast<const uint4*>(qa + 64 * k), *d = reinterpret_cast<const uint4*>(qb + 64 * k);
-        u[0] = a[0], u[1] = a[1], u[2] = b[0], u[3] = b[1], u[4] = c[0], u[5] = c[1], u[6] = d[0], u[7] = d[1];
+    // (vectors, not arrays: an array captured by a lambda stayed in scratch memory, 144 bytes a lane, read and written every step)
+    V8 ua, ub, uc, ud;
+    const auto load = [](const uint16_t* p) {
+        const u32x4 __attribute__((address_space(1)))* q = (const u32x4 __attribute__((address_space(1)))*) (uintptr_t) p;
+        return V8{q[0], q[1]};
     };
-    const auto held = [&](const uint4* row, int ks, int r) {   // rows are swizzled by 8 against bank conflicts
-        uint4 v[basalt::gpu::kKrVals / 8];
-#pragma unroll
-        for (int i = 0; i < basalt::gpu::kKrVals / 8; ++i) v[i] = row[(2 * ks + basalt::gpu::kr_from(half) / 8 + i) ^ (r & 7)];
-        basalt::gpu::kr_f16 f;
-        __builtin_memcpy(&f, v, sizeof f);
-        return f;
+    const auto held = [half](const u32x4* row, int ks, int r) {   // rows are swizzled by 8 against bank conflicts
+        static_assert(basalt::gpu::kKrVals == 8);
+        return __builtin_bit_cast(basalt::gpu::kr_f16, row[(2 * ks + basalt::gpu::kr_from(half) / 8) ^ (r & 7)]);
     };
     const int nk = K / 64, s0 = (2 * sub) ^ (la & 7), s1 = (2 * sub + 1) ^ (la & 7);   // lb & 7 is la & 7
-    load(0);
+    ua = load(pa), ub = load(pb), uc = load(qa), ud = load(qb);
 #pragma unroll 1
     for (int k = 0; k < nk; ++k) {
-        sa[la][s0] = u[0], sa[la][s1] = u[1], sa[lb][s0] = u[2], sa[lb][s1] = u[3];
-        sw[la][s0] = u[4], sw[la][s1] = u[5], sw[lb][s0] = u[6], sw[lb][s1] = u[7];
+        sa[la][s0] = ua.a, sa[la][s1] = ua.b, sa[lb][s0] = ub.a, sa[lb][s1] = ub.b;
+        sw[la][s0] = uc.a, sw[la][s1] = uc.b, sw[lb][s0] = ud.a, sw[lb][s1] = ud.b;
         __syncthreads();
-        if (k + 1 < nk) load(k + 1);
+        const int n = 64 * min(k + 1, nk - 1);   // (the last step loads its own values again: no branch)
+        ua = load(pa + n), ub = load(pb + n), uc = load(qa + n), ud = load(qb + n);
         const int ma = wm * 32 + l16, wr = wn * 64 + l16;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {

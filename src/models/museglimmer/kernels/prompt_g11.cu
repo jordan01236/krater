@@ -31,6 +31,7 @@ constexpr int kThreads = 256;
 #if defined(BASALT_HIP_KR)
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
+using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using v2h = _Float16 __attribute__((ext_vector_type(2)));
 
 // eight E2M1 codes (nibble j = value j) as FP16 pairs in their order: every value's low byte is zero
@@ -44,13 +45,13 @@ __device__ __forceinline__ void codes8(uint32_t w, uint32_t* o) {
     o[3] = __builtin_amdgcn_perm(ho, he, 0x070C030Cu);
 }
 // sixteen values times 2^-8 of their UE4M3 scale (byte `i` of s)
-__device__ __forceinline__ void unpack16(uint2 q, uint32_t s, uint4* o) {
+__device__ __forceinline__ void unpack16(uint32_t q0, uint32_t q1, uint32_t s, u32x4* o) {
     const uint32_t h = (s & 0x7Fu) << 7, h2 = h | (h << 16);
     v2h vs;
     __builtin_memcpy(&vs, &h2, 4);
     uint32_t c[8];
-    codes8(q.x, c);
-    codes8(q.y, c + 4);
+    codes8(q0, c);
+    codes8(q1, c + 4);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         v2h p;
@@ -58,11 +59,11 @@ __device__ __forceinline__ void unpack16(uint2 q, uint32_t s, uint4* o) {
         p = p * vs;
         __builtin_memcpy(c + i, &p, 4);
     }
-    o[0] = make_uint4(c[0], c[1], c[2], c[3]);
-    o[1] = make_uint4(c[4], c[5], c[6], c[7]);
+    o[0] = u32x4{c[0], c[1], c[2], c[3]};
+    o[1] = u32x4{c[4], c[5], c[6], c[7]};
 }
-__device__ __forceinline__ v16h row16(const uint4* row, int ks, int r) {   // rows are swizzled by 8 against bank conflicts
-    uint4 v[2] = {row[(2 * ks) ^ (r & 7)], row[(2 * ks + 1) ^ (r & 7)]};
+__device__ __forceinline__ v16h row16(const u32x4* row, int ks, int r) {   // rows are swizzled by 8 against bank conflicts
+    u32x4 v[2] = {row[(2 * ks) ^ (r & 7)], row[(2 * ks + 1) ^ (r & 7)]};
     v16h f;
     __builtin_memcpy(&f, v, 32);
     return f;
@@ -77,8 +78,8 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
                                                              int64_t rows, int64_t K, const uint16_t* __restrict__ act, float act_inv,
                                                              int tokens, void* __restrict__ dst, int64_t ld, float out_f, int group) {
 #if defined(BASALT_HIP_KR)
-    __shared__ __align__(16) uint4 sa[128][8];
-    __shared__ __align__(16) uint4 sw[128][8];
+    __shared__ __align__(16) u32x4 sa[128][8];
+    __shared__ __align__(16) u32x4 sw[128][8];
     constexpr int kRowsB = GLU ? 64 : 128;   // output rows a block
     // blocks in groups of `group` row tiles over all token tiles: neighbours share rows and tokens in the caches
     const int nx = (int) gridDim.x, ny = (int) gridDim.y, lin = (int) (blockIdx.y * gridDim.x + blockIdx.x);
@@ -102,27 +103,32 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint4 xa0, xa1, xb0, xb1;
-    uint2 qa, qb;
-    uint32_t za, zb;
-    const auto load = [&](int k) {
-        const uint4 *a = reinterpret_cast<const uint4*>(pa + 64 * k), *b = reinterpret_cast<const uint4*>(pb + 64 * k);
-        xa0 = a[0], xa1 = a[1], xb0 = b[0], xb1 = b[1];
-        qa = *reinterpret_cast<const uint2*>(ca + 32 * k), qb = *reinterpret_cast<const uint2*>(cb + 32 * k);
-        za = ka[512 * k], zb = kb[512 * k];
-    };
+    // (compiler vectors: uint4 variables captured by a lambda stayed in scratch memory, 80 bytes a lane, read and written every step)
+    u32x4 xa0, xa1, xb0, xb1;
+    uint32_t qa0, qa1, qb0, qb1, za, zb;
+    const auto global4 = [](const void* p) { return *(const __attribute__((address_space(1))) u32x4*) (uintptr_t) p; };
+    const auto global1 = [](const void* p) { return *(const __attribute__((address_space(1))) uint32_t*) (uintptr_t) p; };
     const int nk = (int) (K / 64);
-    load(0);
+    // step k's values to registers (a macro: see above)
+#define BASALT_G11_LOAD(k)                                                                        \
+    xa0 = global4(pa + 64 * (k)), xa1 = global4(pa + 64 * (k) + 8);                               \
+    xb0 = global4(pb + 64 * (k)), xb1 = global4(pb + 64 * (k) + 8);                               \
+    qa0 = global1(ca + 32 * (k)), qa1 = global1(ca + 32 * (k) + 4);                               \
+    qb0 = global1(cb + 32 * (k)), qb1 = global1(cb + 32 * (k) + 4);                               \
+    za = ka[512 * (k)], zb = kb[512 * (k)]
+    BASALT_G11_LOAD(0);
 #pragma unroll 1
     for (int k = 0; k < nk; ++k) {
         const int s0 = (2 * sub) ^ (la & 7), s1 = (2 * sub + 1) ^ (la & 7);   // lb & 7 is la & 7
-        uint4 u[4];
-        unpack16(qa, za, u);
-        unpack16(qb, zb, u + 2);
+        u32x4 u[4];
+        unpack16(qa0, qa1, za, u);
+        unpack16(qb0, qb1, zb, u + 2);
         sa[la][s0] = xa0, sa[la][s1] = xa1, sa[lb][s0] = xb0, sa[lb][s1] = xb1;
         sw[la][s0] = u[0], sw[la][s1] = u[1], sw[lb][s0] = u[2], sw[lb][s1] = u[3];
         __syncthreads();
-        if (k + 1 < nk) load(k + 1);
+        if (k + 1 < nk) {
+            BASALT_G11_LOAD(k + 1);
+        }
         const int ma = wm * 32 + l16, wr = wn * 64 + l16;   // GLU: wave parity 0 the gate's rows, 1 the up's: see below
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -139,6 +145,7 @@ __global__ void __launch_bounds__(kThreads) prompt_g11_kernel(const uint8_t* __r
         }
         __syncthreads();
     }
+#undef BASALT_G11_LOAD
     const float fg = *sg * 256.0f * act_inv, fu = GLU ? *su * 256.0f * act_inv : 0.0f;
 #pragma unroll
     for (int i = 0; i < 2; ++i)
