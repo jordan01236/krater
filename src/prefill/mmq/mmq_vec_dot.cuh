@@ -42,29 +42,26 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    float dA[ntx][8][MMQ_TILE_NE_K / QI8_0];
+    // One group of 32 values at a time, its scales with it: all the tile's scales at once are more than the registers hold,
+    // and the compiler then keeps them in scratch memory (video memory, read again at every use).
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+        const int k0 = k00 + k01;
+        float dA[ntx][8];
 #pragma unroll
-    for (int n = 0; n < ntx; ++n) {
+        for (int n = 0; n < ntx; ++n) {
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+            for (int r = 0; r < 8; ++r) {
 #if defined(BASALT_MMQ_HIP_GFX12)
-            const int i = i0 + n * 16 + lh * 8 + r;
+                const int i = i0 + n * 16 + lh * 8 + r;
 #else
-            const int i = i0 + n * 16 + lh + 2 * r;
+                const int i = i0 + n * 16 + lh + 2 * r;
 #endif
-#pragma unroll
-            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
-                dA[n][r][k01 / QI8_0] = x_df[i * sram_stride + (k00 + k01) / QI8_0];
+                dA[n][r] = x_df[i * sram_stride + k0 / QI8_0];
             }
         }
-    }
-
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx * 16) {
-#pragma unroll
-        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
-            const int k0 = k00 + k01;
-            const int kb = k01 / QI8_0;
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
             const int * yp = y_qs + (j0 + l16) * MMQ_TILE_Y_K + k01;
             const float dB = (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
                 ?             y_df[(j0 + l16) * MMQ_TILE_Y_K + k01 / QI8_1]
@@ -94,7 +91,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma(
                 float * sp = sum + ((j0 / 16) + n) * 8;
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    sp[r] += (float) ci[r] * dA[n][r][kb] * dB;
+                    sp[r] += (float) ci[r] * dA[n][r] * dB;
                 }
             }
         }
@@ -149,20 +146,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_wmma(
     const half2 * y_dm = (const half2 *) y;
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    float2 dmA[ntx][8][MMQ_TILE_NE_K / QI8_1];
+#pragma unroll 1   // a group at a time, as above
+    for (int kb = 0; kb < MMQ_TILE_NE_K / QI8_1; ++kb) {
+        const int k01 = kb * QI8_1;
+        float2 dmA[ntx][8];
 #pragma unroll
-    for (int n = 0; n < ntx; ++n)
+        for (int n = 0; n < ntx; ++n)
 #pragma unroll
-        for (int r = 0; r < 8; ++r)
+            for (int r = 0; r < 8; ++r)
+                dmA[n][r] = __half22float2(x_dm[(i0 + n * 16 + mmq_wmma_row(lh, r)) * sram_stride + k00 / QI8_1 + kb]);
 #pragma unroll
-            for (int kb = 0; kb < MMQ_TILE_NE_K / QI8_1; ++kb)
-                dmA[n][r][kb] = __half22float2(x_dm[(i0 + n * 16 + mmq_wmma_row(lh, r)) * sram_stride + k00 / QI8_1 + kb]);
-
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += ntx * 16) {
-#pragma unroll
-        for (int kb = 0; kb < MMQ_TILE_NE_K / QI8_1; ++kb) {
-            const int k01 = kb * QI8_1;
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
             const int * yp = y_qs + (j0 + l16) * MMQ_TILE_Y_K + k01;
             const float2 dsB = __half22float2(y_dm[(j0 + l16) * MMQ_TILE_Y_K + kb]);
             const mmq_wmma_op b0(yp, lh), b1(yp + 4, lh);
@@ -175,7 +169,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_wmma(
                 float * sp = sum + ((j0 / 16) + n) * 8;
 #pragma unroll
                 for (int r = 0; r < 8; ++r)
-                    sp[r] += dmA[n][r][kb].x * dsB.x * (float) c[r] + dmA[n][r][kb].y * dsB.y;
+                    sp[r] += dmA[n][r].x * dsB.x * (float) c[r] + dmA[n][r].y * dsB.y;
             }
         }
     }
