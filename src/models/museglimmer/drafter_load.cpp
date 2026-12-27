@@ -40,26 +40,31 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
 }
 
 const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                                 std::string& err) {
+                                                 std::string& err, bool host) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
         (int64_t) t->shape[1] != rows) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = nullptr;
+    if (host) {
+        if (cudaMallocHost(&p, t->bytes) != cudaSuccess) cudaGetLastError(), p = nullptr;
+        else host_bufs_.push_back(p);
+    } else {
+        p = device_buf(t->bytes);
+    }
     if (!p) {
-        err = "out of device memory loading " + name;
+        err = std::string("out of ") + (host ? "page-locked" : "device") + " memory loading " + name;
         return nullptr;
     }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = device_;
+    if (host) it.host = static_cast<uint8_t*>(p);
+    else it.dev = p, it.device = device_, weight_bytes_ += t->bytes;
     reads.add(it);
-    weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
 }
 
@@ -74,8 +79,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         if (!mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)) ||
-        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
-        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
+        // (a block reads a few hundred rows of these two: with a pack for small cards they stay in page-locked RAM)
+        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err, g.gg)) ||
+        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err, g.gg)))
         return false;
     w->layers.assign((size_t) d.layers, DraftLayer{});
     for (int l = 0; l < d.layers; ++l) {

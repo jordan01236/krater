@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
-constexpr int kChunk = 2048;                    // rows of a product's chunk
+constexpr int kChunk = 512;                     // rows of a product's chunk (Krater: 2048 took 99 MiB more of the card)
 constexpr int kWindow = 32;                      // patches a window side
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 

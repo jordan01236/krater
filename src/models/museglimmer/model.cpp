@@ -162,6 +162,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         cudaFree(p);
     }
     if (gg_host_) cudaFreeHost(gg_host_);
+    for (void* p : host_bufs_) cudaFreeHost(p);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -644,7 +645,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
-    if (req.draft) c.weights += drafter_card_bytes(pack);
+    if (req.draft) {
+        c.weights += drafter_card_bytes(pack);
+        if (g.gg)
+            for (const char* n : {"dflash.selector.pred", "dflash.selector.succ"})
+                if (const TensorRef* t = pack.find(n)) p.host.pinned += t->bytes;
+    }
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
@@ -692,7 +698,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+        if (name.starts_with("dflash.") && !(pack.geo.gg && (name == "dflash.selector.pred" || name == "dflash.selector.succ"))) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;
 }
 

@@ -123,7 +123,7 @@ private:
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
-    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err, bool host = false);
     void* device_buf(uint64_t bytes);
     bool output_edit(std::string& err);   // Krater: BASALT_KRATER_EDIT (core/output_edit_file.hpp)
     basalt::kernels::EditSite embd_edit_;
@@ -147,6 +147,7 @@ private:
     Mat embd_, head_;
     GgMat gg_embd_, gg_head_;
     void* gg_host_ = nullptr;                ///< the embedding's blocks (page-locked)
+    std::vector<void*> host_bufs_;   // Krater: page-locked tensors the card reads in place
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
