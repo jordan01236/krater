@@ -16,7 +16,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
 // the prompt is tokenized canonically, and the ids stop matching inside the reply. Where a conversation this request
-// can continue (the live one, or an idle slot's) holds ids that spell exactly the bytes of the prompt's next tokens,
+// can continue (the live one, an idle slot's, or one parked in RAM or on disk) holds ids that spell exactly the bytes of the prompt's next tokens,
 // ending on a prompt token boundary, the held ids stand for those tokens: the request continues them instead of
 // reading the reply again from a checkpoint (and leaving a copy of the conversation behind in another slot).
 // Pictures in the held conversation have to be the prompt's own, in the same order; ones after its end move with the
@@ -44,6 +44,30 @@ void Request::respell_prompt() {
             const BSlot& sl = runtime_.bs[(size_t) b];
             if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec) offer(sl.ids, sl.imgs, b);
         }
+    // The parked conversations: another request (a second chat, a helper's) moved this one out of the session, and its
+    // ids are the model's own as before.  Only one longer than every exact start is worth other ids: the prompt would
+    // stop matching that start.
+    constexpr int kParked = -2;
+    std::vector<int32_t> stored;   // the disk tier's index may change after the look: a copy
+    int64_t exact = 0;
+    for (const ConvCheckpoint& c : runtime_.checks)
+        if ((int64_t) c.ids.size() > exact && starts_with(c.ids, c.imgs)) exact = (int64_t) c.ids.size();
+    exact = std::max(exact, runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec).tokens);
+    if (runtime_.disk.enabled())
+        exact = std::max(exact, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec).tokens);
+    runtime_.conversations->each_live(want_cvec, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs) {
+        if ((int64_t) held.size() > exact) offer(held, held_imgs, kParked);
+    });
+    if (runtime_.disk.enabled())
+        runtime_.disk.each_live(want_cvec, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs) {
+            if ((int64_t) held.size() <= exact) return;
+            const int64_t before = meet.held;
+            offer(held, held_imgs, kParked);
+            if (meet.held > before) {
+                stored = held;
+                best = &stored;
+            }
+        });
     if (best == nullptr || !meet.respelled()) return;
     // a held conversation that stopped inside a picture's pads: the rest of its rows cannot be read on their own
     if (!media.empty() && ids32[(size_t) meet.resume] == ids32[(size_t) meet.resume - 1] &&
@@ -58,7 +82,7 @@ void Request::respell_prompt() {
     runtime_.req_imgs = std::move(media);
     media_moved();
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
-                      "(%+lld tokens)", from_slot < 0 ? "the live conversation" : ("slot " + std::to_string(from_slot)).c_str(),
+                      "(%+lld tokens)", from_slot == kParked ? "a parked conversation" : from_slot < 0 ? "the live conversation" : ("slot " + std::to_string(from_slot)).c_str(),
                       (long long) from, (long long) (grown - n));
     n = grown;
 }

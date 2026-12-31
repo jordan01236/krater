@@ -586,6 +586,14 @@ public:
         return best;
     }
 
+    /// `fn(ids, imgs)` for the live tokens and pictures of every parked conversation with this control-vector state,
+    /// the most recently parked first.  The references hold until the cache changes.
+    template<class Fn>
+    void each_live(bool cvec, Fn&& fn) const {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].cvec == cvec) fn(entries_[i].live.ids, entries_[i].live.imgs);
+    }
+
     /// Index of a budgeted park that can restore the outgoing conversation and its checkpoints.
     /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
     std::optional<size_t> covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,

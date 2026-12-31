@@ -42,6 +42,17 @@ SavedConversation kv_image(std::initializer_list<int32_t> ids, size_t kv_bytes) 
 }
 
 int run_conversation_cache_test() {
+    {   // every parked conversation's ids, the newest first, under one control-vector state
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put(image({1, 2, 3})) && cache.put(image({1, 5})) && cache.put(image({7, 8}, false)), "three parked");
+        std::vector<std::vector<int32_t>> seen;
+        const auto look = [&](const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>&) { seen.push_back(ids); };
+        cache.each_live(true, look);
+        check(seen == std::vector<std::vector<int32_t>>{{1, 5}, {1, 2, 3}}, "each_live: the newest first, the other state left out");
+        seen.clear();
+        cache.each_live(false, look);
+        check(seen == std::vector<std::vector<int32_t>>{{7, 8}}, "each_live: the other control-vector state");
+    }
     {
         constexpr size_t tail = 8192, cap = 4 * tail;
         ConversationCache cache(cap, 4);

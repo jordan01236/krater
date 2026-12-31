@@ -791,6 +791,14 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     return best;
 }
 
+void ConversationStore::each_live(bool cvec, const std::function<void(const std::vector<int32_t>&,
+                                                                      const std::vector<ConversationImageKey>&)>& fn) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_)
+        if (e->mine && e->cvec == cvec && !e->ids.empty()) fn(e->ids, e->imgs);
+}
+
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                               bool cvec) const {
     if (!open_) return false;

@@ -480,6 +480,12 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
         Store d;
         CHECK(d.open(dir, id, 1ull << 30, err));
         CHECK(d.write(source(old), err));
+        size_t seen = 0;
+        d.each_live(true, [&](const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs) {
+            seen += ids == old_ids && imgs.empty() ? 1 : 100;
+        });
+        d.each_live(false, [&](const std::vector<int32_t>&, const std::vector<ConversationImageKey>&) { seen += 100; });
+        CHECK(seen == 1);
         const auto before = dir_files(dir);
         for (const SavedConversation* replacement : {&same, &longer}) {
             int budget = 0;
